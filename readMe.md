@@ -1,6 +1,6 @@
 # midiAutoDJ with Hybrid Phrase-Matching
 
-This is a modified version of the original `[midiAutoDJ` script]([Auto-DJ extension for beatmatching and harmonic mixing - Controller mappings - Mixxx](https://www.mixxx.org/forums/viewtopic.php?f=7&t=8318)) (by Sophia Herzog & Stephen Larroque). It introduces a **Hybrid Mixing Engine** that decides whether to beatmatch or simply fade based on tempo differences, and adds **Automatic Phrase Matching** to align intros and outros perfectly.
+This is a modified version of the original [`midiAutoDJ`](https://www.mixxx.org/forums/viewtopic.php?f=7&t=8318) script (by Sophia Herzog & Stephen Larroque). It introduces a **Hybrid Mixing Engine** that decides whether to beatmatch or simply fade based on tempo differences, and adds **Automatic Phrase Matching** to align intros and outros perfectly.
 
 ## Key Features
 
