@@ -197,6 +197,14 @@ midiAutoDJ.toggle = function(value, group, control) { // Called by signal connec
     } else if (midiAutoDJ.sleepTimer) {
         engine.stopTimer(midiAutoDJ.sleepTimer);
         midiAutoDJ.sleepTimer = 0;
+
+		// --- Reset Play Position of stopped decks ---
+        if (engine.getValue("[Channel1]", "play_indicator") === 0) {
+             engine.setValue("[Channel1]", "playposition", 0.0);
+        }
+        if (engine.getValue("[Channel2]", "play_indicator") === 0) {
+             engine.setValue("[Channel2]", "playposition", 0.0);
+        }
     }
 };
 
