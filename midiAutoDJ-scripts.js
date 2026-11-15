@@ -1,505 +1,832 @@
 /*
-    midiAutoDJ
-    License: GPLv3, at your discretion
-     Author: Sophia Herzog, 2016-2017
-             Stephen Larroque, 2021 (update compatibility to Mixxx v2.3.0)
+    midiAutoDJ
+    License: GPLv3, at your discretion
+     Author: Sophia Herzog, 2016-2017
+             Stephen Larroque, 2021 (update compatibility to Mixxx v2.3.0)
+             budul100, 2025 (hybrid sync, phrase matching, state machine rewrite)
 
-    Using MIDI scripting to improve automatic DJ function:
-        - sync bpm of decks
-        - sync key of decks
-        - select suitable tracks according to
-            * difference in BPM
-            * difference in key
+    Using MIDI scripting to improve the automatic DJ function:
+        - sync bpm of decks (only if the tempo gap is small enough, otherwise plain fade)
+        - align intro and outro phrases of consecutive tracks
+        - select suitable tracks according to difference in BPM and (optionally) key
 
-    ----------------------------------------------------------------------------
-    CRITICAL MIXXX CONFIGURATION:
-    For the Phrase Matching (Intro/Outro alignment) to work correctly, 
-    you MUST set the following in Mixxx (Preferences -> Auto DJ):
-    
-    1. Transition Mode: "Fade at Outro Start"
-       - The script relies on the exact start time of the Outro.
-       
-    2. Default Transition Duration: 20s or more
-       - Set this HIGHER than your average Intro/Outro length.
-       - The script acts as a LIMITER: It will shorten the transition 
-         dynamically to the minimum of (Intro vs. Outro).
-       - If you set this too short (e.g., 5s), Mixxx will cut the transition
-         before the script can align the phrases.
-    ----------------------------------------------------------------------------
+    ----------------------------------------------------------------------------
+    MIXXX CONFIGURATION (Preferences -> Auto DJ):
 
-    Usage:
-     1. Configure script options to your liking (see below)
-     2. Install a virtual midi port/controller, eg, loopMIDI on Windows.
-     3. Navigate to Options, Preferences, Controllers
-        * in the main panel, click on Open User Mapping Folder button. Unzip the .js and .xml files inside this folder.
-        * select on the left side panel the virtual midi port you just created.
-     4. In the Load Mapping dropdown selector, select midiAutoDJ.
-     5. Check that the checkbox Enabled is checked.
-     6. [Apply], [OK]
-     7. Restart Mixxx
-     8. Use Auto DJ as usual.
-        * Tweak the parameters in this script as necessary. One way to know if it works is to drop one fast tempo music, start autodj, then try to load a much slower tempo music (more than 12 BPM of difference), then Auto DJ should by default remove it. Adjust the parameters as necessary to deal with this situation as you wish.
+    1. Transition Mode: "Fade at Outro Start"
+       - The script relies on the exact start time of the Outro.
+       - Mixxx cuts a longer outro itself in this mode (native behaviour).
 
-    Notes and Troubleshooting:
-     * When     using the Quick Effects fade, in Mixxx preferences, try to set Crossfader to
-           Slow fade/Fast cut (additive), with  half logarithmic / scratching value
-     * When not using the Quick Effects fade, in Mixxx preferences, try to set Crossfader to
-           Constant power,                with fully linear      / mixing     value
-     * The script starts / pauses / resumes automatically, when you enable / disable Auto DJ
-     * For initially setting the fader, the script assumes two empty decks, fades to Channel1
-     * If no next track is found or tracks are skipped before being properly displayed,
-       try to increase midiAutoDJ.refineDuration in Advanced Options
-     * If synchronising BPM, phase or key appears to lack sufficient time or does not find a beat,
-       try to increase Auto DJ fade duration in Mixxx (30 seconds is usually fine), and
-       try to decrease midiAutoDJ.sleepDuration in Advanced Options below.
-     * First, let Mixxx analyse your library for BPM and key
-     * Helpful resources to update compatibility in the future: https://github.com/mixxxdj/mixxx/wiki/Midi-Scripting and https://github.com/mixxxdj/mixxx/wiki/Midi-Controller-Mapping-File-Format and get inspiration from other user custom mappings on the forum.
-     * Set AutoDJ transition to "Fade to Outro" and 30s for best results.
-     * Set BPM detection to variable tempo (disable assume constant tempo) in preferences.
-     * Sync disabling was disabled in the script, because the script often failed to activate sync for some reason. Once the script activates syncing, the decks will stay synced forever, until autodj is turned off.
-     * On Windows, create 2 different loopback devices with two different softwares (eg, loopMIDI and LoopBe1) and set them both to midiAutoDJ controller. This will allow to avoid the script failing to get inputs and stopping to work transitions for some reason.
+    2. Default Transition Duration: 20s or more
+       - Used by Mixxx when tracks have no intro/outro cues.
+    ----------------------------------------------------------------------------
+
+    Structure:
+        The script is a small state machine driven by a timer.
+        IDLE   : exactly one deck plays. The idle deck is inspected ONCE per loaded track
+                 (skip check, tempo preset, phrase seek). No controls are written repeatedly.
+        FADING : both decks play. Crossfader progress drives sync, bass cut, quick effect.
+        The transition IDLE -> FADING and back is edge-triggered; cleanup runs once per edge.
+
+    Usage:
+     1. Configure script options to your liking (see below)
+     2. Install a virtual midi port/controller, eg, loopMIDI on Windows.
+     3. Navigate to Options, Preferences, Controllers
+        * click on the Open User Mapping Folder button and copy the .js and .xml files there.
+        * select on the left side panel the virtual midi port you just created.
+     4. In the Load Mapping dropdown selector, select midiAutoDJ.
+     5. Check that the checkbox Enabled is checked.
+     6. [Apply], [OK]
+     7. Restart Mixxx
+     8. Use Auto DJ as usual. Set midiAutoDJ.debug = 1 to see decisions in the Mixxx log.
+
+    Notes and Troubleshooting:
+     * When     using the Quick Effects fade, in Mixxx preferences, try to set Crossfader to
+           Slow fade/Fast cut (additive), with  half logarithmic / scratching value
+     * When not using the Quick Effects fade, in Mixxx preferences, try to set Crossfader to
+           Constant power,                with fully linear      / mixing     value
+     * The script starts / pauses / resumes automatically, when you enable / disable Auto DJ.
+       Disabling Auto DJ releases sync, bass cut and quick effect of both decks.
+     * If no next track is found or tracks are skipped before being properly displayed,
+       try to increase midiAutoDJ.refineDuration in Advanced Options
+     * If synchronising BPM or phase appears to lack sufficient time,
+       try to increase Auto DJ fade duration in Mixxx (30 seconds is usually fine).
+     * First, let Mixxx analyse your library for BPM, key and intro/outro cues.
+     * Keep the Auto DJ queue filled (Auto DJ preferences: re-queue / random queue),
+       otherwise the last track simply plays out.
+     * On Windows, create 2 different loopback devices with two different softwares
+       (eg, loopMIDI and LoopBe1) and set them both to midiAutoDJ controller, if the script
+       stops getting inputs for some reason.
+     * Helpful resources: https://github.com/mixxxdj/mixxx/wiki/Midi-Scripting
 */
 
 var midiAutoDJ = {};
 
 // Basic Options
-midiAutoDJ.maxBpmAdjustment = 300;     // Maximum adjustment of BPM allowed for beats to sync
-                                    // Note the difference of both tracks BPMs may be twice as much,
-                                    // by matching two beats to one beat, where appropriate. This
-                                    // allows for greater genre permeability and inclusion of half-
-                                    // or double-time tracks
-                                    // Unit: BPM, Integer; Range: 0 to MaxInt; Default: 12
+midiAutoDJ.maxBpmAdjustment = 300;  // Maximum BPM difference to accept a track. Tracks above are skipped.
+                                    // The difference may be twice as much by matching two beats to one
+                                    // (half- or double-time). Set high to allow genre changes.
+                                    // Unit: BPM; Range: 0 to MaxInt
 
-midiAutoDJ.pitchLimit = 40;            // Hybrid Sync Threshold.
-                                    // If BPM difference is smaller than this -> SYNC (Beatmatch).
-                                    // If BPM difference is larger than this  -> NO SYNC (Fade original tempo).
-                                    // Prevents extreme pitching artifacts.
-                                    // Unit: BPM; Default: 8.0
+midiAutoDJ.pitchLimitPercent = 8.0; // Hybrid sync threshold, RELATIVE to the current track's tempo.
+                                    // Tempo gap <= limit -> SYNC (beatmatch, tracks get pitched).
+                                    // Tempo gap >  limit -> plain FADE at original tempo.
+                                    // Half/double time is considered (70 vs 140 BPM is a gap of 0%).
+                                    // Unit: Percent; Default: 8.0
 
-midiAutoDJ.bpmSync = 1;             // Toggles if BPM and beat phase are to be synced (1) or not (0).
-                                    // Unit: Binary
+midiAutoDJ.bpmSync = 1;             // Toggles if BPM and beat phase are to be synced (1) or not (0).
+                                    // Unit: Binary
 
-midiAutoDJ.bpmSyncFade = 1;         // Toggles if BPM is to be synchronised slowly (1) during approximately the
-                                    // first two thirds of crossfading, or if it is to be adjusted abruptly (0)
-                                    // at the first beat found.
-                                    // Requires bpmSync to be enabled (1).
-                                    // Unit: Binary
+midiAutoDJ.bpmSyncFade = 1;         // 1: BPM is synchronised slowly during the first part of crossfading.
+                                    // 0: BPM is adjusted abruptly at the first beat found.
+                                    // Requires bpmSync to be enabled (1).
+                                    // Unit: Binary
 
-midiAutoDJ.adaptiveBpmSearch = 0;   // Try to find a song which matches current BPM very closely (1),
-                                    // or allow maxBpmAdjustment right from the start (0).
-                                    // After skipping skipsTillSurrender songs, the acceptable
-                                    // BPM difference is raised 1/3 of maxBpmAdjustment until
-                                    // maxBpmAdjustment is reached.
-                                    // Unit: Binary
+midiAutoDJ.releaseSyncAt = 0.75;    // Crossfade progress at which the sync lock is released again.
+                                    // Set to 1.0 to keep the lock until the transition has ended.
+                                    // Unit: Float; Range: 0.0 to 1.0
 
-midiAutoDJ.shuffleAfterSkip = 0;    // Shuffle Auto-DJ queue after skipping a track.
-                                    // When using a fixed set of tracks without manual intervention,
-                                    // some tracks may be unreachable, due to having an unfortunate
-                                    // place in the queue ordering. This solves the issue.
-                                    // Unit: Binary
+midiAutoDJ.adaptiveBpmSearch = 0;   // Try to find a song which matches current BPM very closely (1),
+                                    // or allow maxBpmAdjustment right from the start (0).
+                                    // After skipping skipsTillSurrender songs, the acceptable
+                                    // BPM difference is raised by 1/4 of maxBpmAdjustment until
+                                    // maxBpmAdjustment is reached.
+                                    // Unit: Binary
 
-midiAutoDJ.skipsTillSurrender = 0; // Number of times to skip a track before resorting to
-                                    // shuffling and increasing allowed BPM difference.
-                                    // Reduces load on Mixxx, allowing for smoother operation.
-                                    // Unit: Integer; Range: 1 to MaxInt; Default: 24
+midiAutoDJ.shuffleAfterSkip = 0;    // Shuffle Auto-DJ queue after skipsTillSurrender skips.
+                                    // Unit: Binary
 
-midiAutoDJ.careAboutKey = 0;        // Toggles if key is to be taken into account (1),
-                                    // or if key should be ignored (0),
-                                    // when selecting the next track.
-                                    // Unit: Binary
+midiAutoDJ.skipsTillSurrender = 0;  // Number of skips before widening the BPM window / shuffling.
+                                    // 0 disables this logic.
+                                    // Unit: Integer; Range: 0 to MaxInt
 
-midiAutoDJ.adjustKey = 0;           // Toggles if key should be adjusted (1),
-                                    // or if key should stay untouched (0),
-                                    // when fading a deck out.
-                                    // Unit: Binary
+midiAutoDJ.careAboutKey = 0;        // Toggles if key is taken into account (1) when selecting the next track.
+                                    // Unit: Binary
 
-midiAutoDJ.fadeQuickEffect = 1;     // Toggles if Quick Effect filter should be faded (1).
-                                    // or if it should stay untouched (0).
-                                    // Unit: Binary
+midiAutoDJ.adjustKey = 0;           // Toggles if key of the outgoing deck is adjusted (1) late in the fade.
+                                    // Unit: Binary
 
-midiAutoDJ.reverseQuickEffect = 0;  // Toggles direction of Quick Effect fade.
-                                    // 0: Fade out to  left, fade in from right.
-                                    // 1: Fade out to right, fade in from  left.
-                                    // Unit: Binary
+// Quick Effect (filter) fade
+midiAutoDJ.fadeQuickEffect = 1;     // Toggles if Quick Effect filter should be faded (1) or left alone (0).
+                                    // Unit: Binary
 
-midiAutoDJ.fadeRange = 0.25;         // Decide how far the Quick Effects knob should turn
-                                    // 0.0: No fade at all
-                                    // 0.5: Fade out to 25%, fade in from 75%
-                                    // 1.0: Fade out to  0%, fade in from 100%
-                                    // Unit: Float; Range: 0.0 to 1.0; Default: 0.5
-midiAutoDJ.lowChangeRate = 0.1;     // Decide how fast the low knob should turn left while transitioning
-                                    // 0.0 Does not turn left at all
-                                    // 1.0: Turns to the far left instantly
-                                    // Unit: Float; Range: 0.0 to 1.0; Default: 0.5
+midiAutoDJ.reverseQuickEffect = 0;  // 0: Outgoing deck fades to the left, incoming comes in from the right.
+                                    // 1: Outgoing deck fades to the right, incoming comes in from the left.
+                                    // Unit: Binary
+
+midiAutoDJ.fadeRange = 0.25;        // How far the Quick Effect knob should turn.
+                                    // 0.0: No fade at all; 0.5: out to 25% / in from 75%; 1.0: full range.
+                                    // Unit: Float; Range: 0.0 to 1.0
+
+// Bass cut (tied to crossfade progress, so it scales with the transition length)
+midiAutoDJ.bassCut = 1;             // Cut the low EQ of the outgoing deck during the fade (1) or not (0).
+                                    // Unit: Binary
+
+midiAutoDJ.bassCutStart = 0.25;     // Crossfade progress where the outgoing bass starts to close.
+                                    // Unit: Float; Range: 0.0 to 1.0
+
+midiAutoDJ.bassCutEnd = 0.6;        // Crossfade progress where the outgoing bass is fully cut.
+                                    // Unit: Float; Range: 0.0 to 1.0
+
+midiAutoDJ.bassCutIncoming = 0;     // 1: Incoming deck starts without bass and gets it back over the same
+                                    // range (classic bass swap). 0: incoming bass is left untouched.
+                                    // Unit: Binary
+
+// Phrase matching
+midiAutoDJ.phraseSeek = 1;          // If the incoming intro is LONGER than the outgoing outro, start the
+                                    // incoming track further into its intro, so that intro end and outro
+                                    // end coincide (the drop lands exactly when the old track ends).
+                                    // The opposite case (outro longer than intro) is handled by Mixxx itself
+                                    // in "Fade at Outro Start" mode. Needs intro/outro cues.
+                                    // Unit: Binary
+
+midiAutoDJ.snapSeekToBeat = 1;      // Snap the phrase seek position to the closest beat of the incoming track.
+                                    // Unit: Binary
+
+midiAutoDJ.hardCutAtIntroEnd = 0;   // 0: NATIVE. Mixxx alone drives the crossfader (recommended).
+                                    // 1: Script forces the crossfader to the incoming deck as soon as its
+                                    //    intro has ended. Mixxx may overwrite this on its next update,
+                                    //    use only if you really want the script's cut.
+                                    // Unit: Binary
 
 // Advanced Options
-midiAutoDJ.refineDuration = 500; // Duration of sleeping between two track skips.
-                                  // If Mixxx appears to hang or be overwhelmed when searching
-                                  // for the next track, increase this value.
-                                  // Note: Must NOT be smaller than midiAutoDJ.sleepDuration
-                                  // Unit: Milliseconds; Default: 1000
-midiAutoDJ.sleepDuration = 200;   // Duration of sleeping between actions.
-                                  // Try to keep it low for best results.
-                                  // Too low values might cause Mixxx to appear to hang.
-                                  // Unit: Milliseconds; Default: 250
+midiAutoDJ.refineDuration = 500;    // Time a newly loaded track must stay unchanged before it is inspected.
+                                    // If Mixxx appears overwhelmed while searching for the next track, raise it.
+                                    // Unit: Milliseconds
+
+midiAutoDJ.sleepDuration = 200;     // Timer interval. Keep it low for best results.
+                                    // Unit: Milliseconds
+
+midiAutoDJ.debug = 0;               // 1: Log decisions to the Mixxx log (controller debug output).
+                                    // Unit: Binary
 
 // Note to developers: Indent with tabs, align with spaces.
 // JSHint configuration block:
 /* jshint curly: true, eqeqeq: true, forin: true, freeze: true, futurehostile: true, latedef: true, nocomma: true, nonew: true, shadow: outer, singleGroups: true, strict: implied, undef: true, unused: true */
-/* globals engine: false */
+/* globals engine: false, print: false */
 
-// Global Variables
-midiAutoDJ.sleepTimer = 0; // 0 signifies a beginTimer error
-midiAutoDJ.connected = 0;  // 0 signifies disconnected state
-midiAutoDJ.syncing = 0;    // 1 signifies Mixxx should be trying to sync both decks
-midiAutoDJ.skips = 0;      // Counts skips since last shuffle
-midiAutoDJ.refineWait = 0; // Counts timer cycles since last track skip
+// State
+midiAutoDJ.sleepTimer = 0;          // 0 signifies no timer
+midiAutoDJ.connected = 0;           // 1 signifies connected to [AutoDJ],enabled
+midiAutoDJ.syncConnection = null;
+midiAutoDJ.prevDeck = 0;            // Deck that plays "the old track"; 0 = unknown
+midiAutoDJ.fading = 0;              // 1 while both decks play
+midiAutoDJ.fadeProgress = 0.0;      // Latched crossfade progress, only ever increases within a fade
+midiAutoDJ.syncing = 0;             // 1 signifies the script has requested a sync lock
+midiAutoDJ.syncDone = 0;            // 1 signifies sync was already used (and released) in this fade
+midiAutoDJ.plan = null;             // Tempo plan of the current transition
+midiAutoDJ.skips = 0;               // Counts skips since last shuffle
 midiAutoDJ.currMaxBpmAdj = midiAutoDJ.maxBpmAdjustment; // Current maximum BPM adjustment in adaptive search
+midiAutoDJ.lastSig = "";            // Signature of the deck pair inspected last
+midiAutoDJ.settleTicks = 0;         // Timer cycles since the signature last changed
+midiAutoDJ.prepared = 0;            // 1 signifies the idle deck was inspected and prepared
+midiAutoDJ.seekTarget = -1.0;       // Fractional play position of the phrase seek; -1 = none
+midiAutoDJ.seekPending = 0;         // 1 signifies the beat snap is still to be done
+midiAutoDJ.seekRetries = 0;         // Counts re-applications of the seek
 
-// Functions
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+midiAutoDJ.group = function(deck) {
+    return "[Channel" + deck + "]";
+};
+
+midiAutoDJ.quickEffectGroup = function(deck) {
+    return "[QuickEffectRack1_[Channel" + deck + "]]";
+};
+
+midiAutoDJ.get = function(deck, control) {
+    return engine.getValue(midiAutoDJ.group(deck), control);
+};
+
+midiAutoDJ.set = function(deck, control, value) {
+    engine.setValue(midiAutoDJ.group(deck), control, value);
+};
+
+midiAutoDJ.isPlaying = function(deck) {
+    return midiAutoDJ.get(deck, "play") > 0;
+};
+
+midiAutoDJ.clamp = function(value, low, high) {
+    return Math.min(high, Math.max(low, value));
+};
+
+midiAutoDJ.log = function(message) {
+    if (midiAutoDJ.debug) {
+        print("midiAutoDJ: " + message);
+    }
+};
+
+// ---------------------------------------------------------------------------
+// Lifecycle (called by Mixxx)
+// ---------------------------------------------------------------------------
+
 midiAutoDJ.init = function(id) { // Called by Mixxx
-    id = 0; // Satisfy JSHint, but keep Mixxx function signature
-    engine.setValue("[Channel1]", "quantize", 1.0);
-    engine.setValue("[Channel2]", "quantize", 1.0);
-    engine.setValue("[Channel1]", "keylock", 1.0);
-    engine.setValue("[Channel2]", "keylock", 1.0);
-    engine.setValue("[Channel1]", "keylockMode", 0.0);
-    engine.setValue("[Channel2]", "keylockMode", 0.0);
+    id = 0; // Satisfy JSHint, but keep Mixxx function signature
+    for (var deck = 1; deck <= 2; deck++) {
+        midiAutoDJ.set(deck, "quantize", 1.0);
+        midiAutoDJ.set(deck, "keylock", 1.0);
+        midiAutoDJ.set(deck, "keylockMode", 0.0);
+    }
 
-    // Prefer to have the fader not changed at start
-    // engine.setValue("[Master]", "crossfader", -1.0); // Assumes empty decks on Channel1 and Channel2; see Notes section above
+    // The crossfader is intentionally left untouched at startup.
 
-    midiAutoDJ.syncConnection = engine.makeConnection("[AutoDJ]", "enabled", "midiAutoDJ.toggle")
-    if (midiAutoDJ.syncConnection) {
-        midiAutoDJ.connected = 1;
-        midiAutoDJ.syncConnection.trigger();
-    } else { // If connecting fails, this allows using the script anyway; least surprise.
-        midiAutoDJ.sleepTimer = engine.beginTimer(midiAutoDJ.sleepDuration, "midiAutoDJ.main()");
-    }
+    midiAutoDJ.syncConnection = engine.makeConnection("[AutoDJ]", "enabled", midiAutoDJ.toggle);
+    if (midiAutoDJ.syncConnection) {
+        midiAutoDJ.connected = 1;
+        midiAutoDJ.syncConnection.trigger();
+    } else { // If connecting fails, this allows using the script anyway; least surprise.
+        midiAutoDJ.log("could not connect to [AutoDJ],enabled, running permanently");
+        midiAutoDJ.resetState();
+        midiAutoDJ.startTimer();
+    }
 };
 
 midiAutoDJ.shutdown = function(id) { // Called by Mixxx
-    id = 0; // Satisfy JSHint, but keep Mixxx function signature
-    var successful_disconnect = midiAutoDJ.syncConnection.disconnect();
-    if (midiAutoDJ.connected && successful_disconnect) {
-        midiAutoDJ.connected = 0;
-    }
-    if (midiAutoDJ.sleepTimer) {
-        engine.stopTimer(midiAutoDJ.sleepTimer);
-    }
+    id = 0; // Satisfy JSHint, but keep Mixxx function signature
+    if (midiAutoDJ.syncConnection) {
+        midiAutoDJ.syncConnection.disconnect();
+        midiAutoDJ.syncConnection = null;
+    }
+    midiAutoDJ.connected = 0;
+    midiAutoDJ.stopTimer();
+};
+
+midiAutoDJ.startTimer = function() {
+    if (!midiAutoDJ.sleepTimer) {
+        midiAutoDJ.sleepTimer = engine.beginTimer(midiAutoDJ.sleepDuration, midiAutoDJ.main);
+    }
+};
+
+midiAutoDJ.stopTimer = function() {
+    if (midiAutoDJ.sleepTimer) {
+        engine.stopTimer(midiAutoDJ.sleepTimer);
+        midiAutoDJ.sleepTimer = 0;
+    }
 };
 
 midiAutoDJ.toggle = function(value, group, control) { // Called by signal connection
-    group = 0;   // Satisfy JSHint, but keep Mixxx function signature
-    control = 0; // Satisfy JSHint, but keep Mixxx function signature
-    if (value) {
-        midiAutoDJ.sleepTimer = engine.beginTimer(midiAutoDJ.sleepDuration, "midiAutoDJ.main()");
-    } else if (midiAutoDJ.sleepTimer) {
-        engine.stopTimer(midiAutoDJ.sleepTimer);
-        midiAutoDJ.sleepTimer = 0;
+    group = 0;   // Satisfy JSHint, but keep Mixxx function signature
+    control = 0; // Satisfy JSHint, but keep Mixxx function signature
+    if (value) {
+        if (midiAutoDJ.sleepTimer) {
+            return; // Already running; never create a second timer
+        }
+        midiAutoDJ.resetState();
+        midiAutoDJ.releaseControls();
+        midiAutoDJ.startTimer();
+        midiAutoDJ.log("Auto DJ enabled");
+    } else {
+        midiAutoDJ.stopTimer();
+        // Hand a clean mixer back to the user, even if a fade was in progress
+        midiAutoDJ.releaseControls();
+        midiAutoDJ.resetState();
 
-		// --- Reset Play Position of stopped decks ---
-        if (engine.getValue("[Channel1]", "play_indicator") === 0) {
-             engine.setValue("[Channel1]", "playposition", 0.0);
+        // Reset play position of stopped decks (they may still sit at a phrase seek position)
+        for (var deck = 1; deck <= 2; deck++) {
+            if (!midiAutoDJ.isPlaying(deck)) {
+                midiAutoDJ.set(deck, "playposition", 0.0);
+            }
         }
-        if (engine.getValue("[Channel2]", "play_indicator") === 0) {
-             engine.setValue("[Channel2]", "playposition", 0.0);
-        }
-    }
+        midiAutoDJ.log("Auto DJ disabled");
+    }
 };
 
+midiAutoDJ.resetState = function() {
+    midiAutoDJ.prevDeck = 0;
+    midiAutoDJ.fading = 0;
+    midiAutoDJ.fadeProgress = 0.0;
+    midiAutoDJ.syncing = 0;
+    midiAutoDJ.syncDone = 0;
+    midiAutoDJ.plan = null;
+    midiAutoDJ.lastSig = "";
+    midiAutoDJ.settleTicks = 0;
+    midiAutoDJ.prepared = 0;
+    midiAutoDJ.seekTarget = -1.0;
+    midiAutoDJ.seekPending = 0;
+    midiAutoDJ.seekRetries = 0;
+};
+
+// Neutralises everything the script may have touched on the mixer
+midiAutoDJ.releaseControls = function() {
+    midiAutoDJ.disableSync();
+    for (var deck = 1; deck <= 2; deck++) {
+        if (midiAutoDJ.bassCut) {
+            midiAutoDJ.set(deck, "filterLow", 1.0);
+        }
+        if (midiAutoDJ.fadeQuickEffect) {
+            engine.setValue(midiAutoDJ.quickEffectGroup(deck), "super1", 0.5);
+        }
+    }
+};
+
+midiAutoDJ.disableSync = function() {
+    for (var deck = 1; deck <= 2; deck++) {
+        midiAutoDJ.set(deck, "sync_mode", 0.0);
+        midiAutoDJ.set(deck, "sync_enabled", 0.0);
+    }
+};
+
+// ---------------------------------------------------------------------------
+// Main loop (called by timer)
+// ---------------------------------------------------------------------------
+
 // Note: Technically, it would be cleaner to use signal connections instead of a timer.
-//       However, I prefer keeping this simple; it's just a MIDI script, after all.
-midiAutoDJ.main = function() { // Called by timer
-    var prev = 1;
-    var next = 2;
-    var prevPos = engine.getValue("[Channel"+prev+"]", "playposition");
-    var nextPos = engine.getValue("[Channel"+next+"]", "playposition");
-    if (prevPos < nextPos) {
-        var tmp = nextPos;
-        nextPos = prevPos;
-        prevPos = tmp;
-        next = 1;
-        prev = 2;
-    }
-    var nextPlaying = engine.getValue("[Channel"+next+"]", "play_indicator");
+//       However, a timer keeps this simple; it's just a MIDI script, after all.
+midiAutoDJ.main = function() {
+    midiAutoDJ.updateRoles();
+    var prev = midiAutoDJ.prevDeck;
+    var next = 3 - prev;
+    var bothPlaying = midiAutoDJ.isPlaying(1) && midiAutoDJ.isPlaying(2);
 
-    var prevBpm = engine.getValue("[Channel"+prev+"]", "file_bpm");
-    var nextBpm = engine.getValue("[Channel"+next+"]", "file_bpm");
-    var diffBpm = Math.abs(nextBpm-prevBpm);
-    var diffBpmDouble = 0; // diffBpm, with bpm of ONE track doubled
-    // Note: Where appropriate, Mixxx will automatically match two beats of one.
-    if (nextBpm < prevBpm) {
-        diffBpmDouble = Math.abs(2*nextBpm-prevBpm);
-    } else {
-        diffBpmDouble = Math.abs(2*prevBpm-nextBpm);
-    }
+    if (bothPlaying && !midiAutoDJ.fading) {
+        midiAutoDJ.startFade(prev, next);
+    } else if (!bothPlaying && midiAutoDJ.fading) {
+        midiAutoDJ.endFade();
+        prev = midiAutoDJ.prevDeck;
+        next = 3 - prev;
+    }
 
-    // Determine if we should sync or just fade based on pitchLimit
-    var shouldSync = (diffBpm <= midiAutoDJ.pitchLimit || diffBpmDouble <= midiAutoDJ.pitchLimit);
-    
-    // Next track is playing --> Fade in progress
-    if (nextPlaying && nextPos > 0.0) { // play_indicator is falsely true, when analysis is needed and similar
-        // Normalised crossfader variable to be used at several points below:
-        if(this.lowChangeRate > 0){
-            var eq = engine.getValue("[Channel"+prev+"]", "filterLow")
-            if(eq > 0){
-                if(eq - this.lowChangeRate < 0){
-                    engine.setValue("[Channel"+ prev +"]", "filterLow", 0);
+    if (midiAutoDJ.fading) {
+        midiAutoDJ.handleFade(prev, next);
+    } else {
+        midiAutoDJ.handleIdle(prev, next);
+    }
+};
 
-                } else {
-                    engine.setValue("[Channel"+ prev +"]", "filterLow", eq-this.lowChangeRate);
-                }
-            }
-        }
-        var crossfader = engine.getValue("[Master]", "crossfader"); // Oscillates between -1.0 and 1.0
-        crossfader = (crossfader+1.0)/2.0; // Oscillates between 0.0 and 1.0
-        if ( next === 1 ) {
-            crossfader = 1.0-crossfader; // Fades from 0.0 to 1.0
-        }
+// Decides which deck plays the old track ("prev"). Based on play state, not on play position:
+// the position of the idle deck is moved by the phrase seek and must not influence the roles.
+midiAutoDJ.updateRoles = function() {
+    var play1 = midiAutoDJ.isPlaying(1);
+    var play2 = midiAutoDJ.isPlaying(2);
+    if (play1 && play2) {
+        if (midiAutoDJ.prevDeck === 0) { // Script started in the middle of a fade
+            var pos1 = midiAutoDJ.get(1, "playposition");
+            var pos2 = midiAutoDJ.get(2, "playposition");
+            midiAutoDJ.prevDeck = (pos1 >= pos2) ? 1 : 2;
+        }
+        // Otherwise keep the roles for the whole fade
+    } else if (play1) {
+        midiAutoDJ.prevDeck = 1;
+    } else if (play2) {
+        midiAutoDJ.prevDeck = 2;
+    } else if (midiAutoDJ.prevDeck === 0) {
+        midiAutoDJ.prevDeck = 1;
+    }
+};
 
-        // --- PHRASE MATCHING PART 2: Scenario "Outro > Intro" (Cut at Intro End) ---
-        var nextIntroEnd = engine.getValue("[Channel"+next+"]", "intro_end_position");
-        var nextTotalSamples = engine.getValue("[Channel"+next+"]", "track_samples");
-        
-        // Only if we have valid cue data
-        if (nextIntroEnd > 0 && nextTotalSamples > 0) {
-            var introEndPos = nextIntroEnd / nextTotalSamples;
-            var currentPos = engine.getValue("[Channel"+next+"]", "playposition");
-            
-            // If the new song has passed its intro...
-            if (currentPos > introEndPos) {
-                // ...force the crossfader to the end immediately (Hard Cut of old song)
-                if (next === 1) {
-                    engine.setValue("[Master]", "crossfader", -1.0);
-                } else {
-                    engine.setValue("[Master]", "crossfader", 1.0);
-                }
-            }
-        }
-        // ----------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// Tempo planning
+// ---------------------------------------------------------------------------
 
-        if ( midiAutoDJ.bpmSync && shouldSync) {
-            // Note: In order to get BPM to sync, but not key, and to get beats aligned nicely,
-            //       I tried lots of variants with sync_enabled, sync_master, beatsync, beatsync_phase, beat_active, ...
-            //       Nothing really worked well, except for the following abomination, which,
-            //       at least, does the job somewhat okay-ish...
-            // Note: Sometimes, Mixxx does not sync close enough for === operator
-            if ( crossfader > 0.75 && midiAutoDJ.syncing ) { // 0.75 should leave at more than one midiAutoDJ.sleepDuration of time
-                // Beat phases should be synchronised by now, so let's disable sync again
-                midiAutoDJ.syncing = 0;
-                if (midiAutoDJ.bpmSyncFade) {
-                    engine.setValue("[Channel"+next+"]", "sync_enabled", 2.0);
-                    //engine.setValue("[Channel"+next+"]", "sync_enabled", 0.0);
-                } else {
-                    engine.setValue("[Channel"+prev+"]", "sync_enabled", 2.0); // Simulating short click of sync button...
-                    //engine.setValue("[Channel"+prev+"]", "sync_enabled", 0.0); // ...needs manual reset to work as expected
-                }
-                // Reset syncing modes before new track is loaded
-                //engine.setValue("[Channel"+prev+"]", "sync_mode", 0.0);
-                //engine.setValue("[Channel"+next+"]", "sync_mode", 0.0);
-            } else if (crossfader < 0.75 && ! midiAutoDJ.syncing ) { // Synchronize BPM
-                // Note midiAutoDJ.syncing prevents entering this case multiple times to avoid Mixxx jumping around madly in BPM doubling cases
-                // Sync Modes: 0=None, 1=Follower, 2=Master; set follower before master, Mixxx would sanity-adjust it too late
-                if (midiAutoDJ.bpmSyncFade) {
-                    midiAutoDJ.syncing = 1;
-                    engine.setValue("[Channel"+next+"]", "sync_mode", 1.0);
-                    engine.setValue("[Channel"+prev+"]", "sync_mode", 2.0);
-                    engine.setValue("[Channel"+next+"]", "sync_enabled", 1.0);
-                    //engine.setValue("[Channel"+next+"]", "sync_enabled", 0.0);
-                } else if (engine.getValue("[Channel"+prev+"]", "beat_active")) { // Beat synchronise this case, sounds less harsh
-                    midiAutoDJ.syncing = 1;
-                    engine.setValue("[Channel"+prev+"]", "sync_mode", 1.0);
-                    engine.setValue("[Channel"+next+"]", "sync_mode", 2.0);
-                    engine.setValue("[Channel"+prev+"]", "sync_enabled", 1.0); // Simulating short click of sync button...
-                    //engine.setValue("[Channel"+prev+"]", "sync_enabled", 0.0); // ...needs manual reset to work as expected
-                }
-                // Sync is now enabled until disabled again
-            }
-            if ( midiAutoDJ.bpmSyncFade && midiAutoDJ.syncing ) {
-                // This is not linear; incremental adjustments start and end slowly
-                // Note: Must finish before crossfader = 0.75 because of the above code block
-                var prevBpmCurrent=engine.getValue("[Channel"+prev+"]", "bpm");
-                var adjustedBpm=prevBpmCurrent+0.25*crossfader*(nextBpm-prevBpmCurrent);
-                if ( diffBpmDouble < diffBpm ) {
-                    if ( nextBpm < prevBpm ) {
-                        adjustedBpm=prevBpmCurrent+0.25*crossfader*(nextBpm*2-prevBpmCurrent);
-                    } else {
-                        adjustedBpm=prevBpmCurrent+0.25*crossfader*(nextBpm/2-prevBpmCurrent);
-                    }
-                }
-                engine.setValue("[Channel"+prev+"]", "bpm", adjustedBpm);
-            }
-        }
+// Decides between SYNC and plain FADE based on the RELATIVE tempo gap.
+// g is the factor applied to the incoming file BPM so that it matches the outgoing BPM
+// (1 = same time, 2 = incoming is half-time, 0.5 = incoming is double-time).
+midiAutoDJ.planTransition = function(prev, next) {
+    var prevBpm = midiAutoDJ.get(prev, "file_bpm");
+    var nextBpm = midiAutoDJ.get(next, "file_bpm");
+    var plan = {
+        valid: false,
+        sync: false,
+        g: 1.0,
+        pct: 0.0,
+        prevBpm: prevBpm,
+        nextBpm: nextBpm,
+        nextAdj: nextBpm
+    };
+    if (!(prevBpm > 0) || !(nextBpm > 0)) {
+        return plan; // Not analysed; plain fade, never write bpm
+    }
 
-        if ( midiAutoDJ.adjustKey && crossfader > 0.75 && engine.getValue("[Channel"+prev+"]", "beat_active")) {
-            // Delay key adjustment until past 75% of fading.
-            var newKey = engine.getValue("[Channel"+next+"]", "key");
-            engine.setValue("[Channel"+prev+"]", "key", newKey); // Mixxx handles the details; does [12+](key%12+1), too
-        }
-        if ( midiAutoDJ.fadeQuickEffect ) {
-            var rangefader = crossfader*midiAutoDJ.fadeRange;          // Fades from 0.0 to fadeRange
-            var fadeIn  = 0.5-rangefader/2.0+midiAutoDJ.fadeRange/2.0; // Fades from fadeRange to 0.5
-            var fadeOut = 0.5-rangefader/2.0;                          // Fades from 0.5 to (1-fadeRange)
-            if ( ! midiAutoDJ.reverseQuickEffect ) {
-                engine.setValue("[QuickEffectRack1_[Channel"+prev+"]]", "super1", fadeOut);
-                engine.setValue("[QuickEffectRack1_[Channel"+next+"]]", "super1", fadeIn );
-            } else {
-                engine.setValue("[QuickEffectRack1_[Channel"+prev+"]]", "super1", fadeIn );
-                engine.setValue("[QuickEffectRack1_[Channel"+next+"]]", "super1", fadeOut);
-            }
-        }
-    } else if (! nextPlaying) { // Next track is stopped --> Disable sync and refine track selection
-        // This is supposed to reduce the chances of Mixxx being overwhelmed due to
-        // too short midiAutoDJ.sleepDuration values by executing the following code only
-        // once per midiAutoDJ.refineDelay at most. This allows fading to be smooth, without hanging GUI when
-        // searching through large lists with shuffling.
-        if ( midiAutoDJ.refineWait*midiAutoDJ.sleepDuration < midiAutoDJ.refineDuration ) {
-            midiAutoDJ.refineWait++;
-            return;
-        } else {
-            midiAutoDJ.refineWait = 0;
-        }
+    var factors = [1.0, 2.0, 0.5];
+    var bestPct = Number.MAX_VALUE;
+    var bestG = 1.0;
+    for (var i = 0; i < factors.length; i++) {
+        var pct = Math.abs(factors[i] * nextBpm - prevBpm) / prevBpm * 100.0;
+        if (pct < bestPct) {
+            bestPct = pct;
+            bestG = factors[i];
+        }
+    }
+    plan.valid = true;
+    plan.g = bestG;
+    plan.pct = bestPct;
+    plan.sync = bestPct <= midiAutoDJ.pitchLimitPercent;
+    plan.nextAdj = prevBpm / bestG; // BPM the incoming deck must show to match the outgoing deck
+    return plan;
+};
 
-        if (midiAutoDJ.bpmSyncFade) {
-            // Avoid timestreching indefinitely due to ever so slight residual offset in BPM float
-            engine.setValue("[Channel"+prev+"]", "bpm", prevBpm);
-        }
+// ---------------------------------------------------------------------------
+// IDLE: inspect the loaded track once, prepare the transition
+// ---------------------------------------------------------------------------
 
-        // ALWAYS disable sync to prevent "Ghost Sync" with the next track ---
-        
-        midiAutoDJ.syncing = 0; // Reset variable
-        
-        // Force both decks to exit sync mode
-        engine.setValue("[Channel"+prev+"]", "sync_mode", 0.0); 
-        engine.setValue("[Channel"+next+"]", "sync_mode", 0.0); 
-        
-        // Explicitly set 'sync_enabled' to 0 for safety to prevent unexpected pitch jumps
-        engine.setValue("[Channel"+prev+"]", "sync_enabled", 0.0);
-        engine.setValue("[Channel"+next+"]", "sync_enabled", 0.0);
+midiAutoDJ.deckSignature = function(deck) {
+    return deck + ":" + midiAutoDJ.get(deck, "track_samples") + ":" + midiAutoDJ.get(deck, "file_bpm");
+};
 
-        if ( midiAutoDJ.fadeQuickEffect ) {
-            // To prepare for next fade
-            engine.setValue("[QuickEffectRack1_[Channel"+next+"]]", "super1", 0.5+midiAutoDJ.fadeRange/2.0);
-            // In case the transition ended to quickly
-            engine.setValue("[QuickEffectRack1_[Channel"+prev+"]]", "super1", 0.5);
-        }
-        
-        // --- Bass immer zurücksetzen, wenn kein Übergang läuft ---
-        if (midiAutoDJ.lowChangeRate > 0) {
-            engine.setValue("[Channel1]", "filterLow", 1); // Bass Deck 1 voll auf
-            engine.setValue("[Channel2]", "filterLow", 1); // Bass Deck 2 voll auf
-        }
+midiAutoDJ.handleIdle = function(prev, next) {
+    var sig = midiAutoDJ.deckSignature(prev) + "|" + midiAutoDJ.deckSignature(next);
+    if (sig !== midiAutoDJ.lastSig) { // New track loaded: wait until Mixxx has settled
+        midiAutoDJ.lastSig = sig;
+        midiAutoDJ.settleTicks = 0;
+        midiAutoDJ.prepared = 0;
+        midiAutoDJ.seekTarget = -1.0;
+        midiAutoDJ.seekPending = 0;
+        midiAutoDJ.seekRetries = 0;
+        return;
+    }
 
-        // Second, refine track selection
-        // Key advantage of trial and error:
-        //  * keeps code simple, Mixxx scripting is not made for this task
-        //  * does not mess with Auto-DJ track source settings or queue ordering
-        var skip = 0;
-        if ( diffBpm > midiAutoDJ.currMaxBpmAdj && diffBpmDouble > midiAutoDJ.currMaxBpmAdj ) {
-            skip = 1;
-        }
-        // Harmonic mixing by key:
-        //   Mixxx internal numbering is based on Traditional key notation:
-        //   Major keys: C = 1, Db = 2, D = 3, Eb     = 4, E = 5, F = 6, F#/Gb= 7, G = 8, Ab = 9, A =10, Bb =11, B =12.
-        //   Minor keys: Cm=13, C#m=14, Dm=15, D#m/Ebm=16, Em=17, Fm=18, F#m  =19, Gm=20, G#m=21, Am=22, Bbm=23, Bm=24.
-        //   Thus, we're fine if either
-        //     1a difference is 0.0 (equal key)
-        //     1b difference corresponds to harmonic switch of tonality, switching major and minor rings at same position in circle of fifths
-        //     2  both are of same tonality (both major / both minor), and
-        //     2a difference corresponds to neighbours in the circle of fifths (harmonic neighbours)
-        //     2b difference corresponds to two  steps         clockwise in circle of fifths (energy mix)
-        //     2c difference corresponds to five steps counter-clockwise in circle of fifths (energy mix)
-        //   If neither is the case, we skip.
-        if (midiAutoDJ.careAboutKey && ! skip) {
-            skip = 1; // In this section, the default is to skip. Good cases are caught below
-            var prevKey = engine.getValue("[Channel"+prev+"]", "key");
-            var nextKey = engine.getValue("[Channel"+next+"]", "key");
-            var diffKey = Math.abs(prevKey-nextKey);
+    if (!midiAutoDJ.prepared) {
+        // Executed only once per refineDuration at most, to avoid overwhelming Mixxx
+        if (midiAutoDJ.settleTicks * midiAutoDJ.sleepDuration < midiAutoDJ.refineDuration) {
+            midiAutoDJ.settleTicks++;
+            return;
+        }
+        midiAutoDJ.prepareTransition(prev, next);
+        return;
+    }
 
-            var smallKey = 0; // Prepend declaration to satisfy JSHint
-            var largeKey = 0; // Prepend declaration to satisfy JSHint
-            if (nextKey < prevKey) {
-                smallKey = nextKey;
-                largeKey = prevKey;
-            } else {
-                smallKey = prevKey;
-                largeKey = nextKey;
-            }
+    midiAutoDJ.maintainSeek(next);
+};
 
-            if (diffKey === 0.0) { // 1a
-                skip = 0;
-            }
-            if (smallKey < 13 && largeKey > 12 &&        // 1b
-                (smallKey < 4 && diffKey === 21.0 ||     // 1b
-                 smallKey > 3 && diffKey ===  9.0   )) { // 1b
-                skip = 0;
-            }
-            if (prevKey < 13 && nextKey < 13 ||    // 2
-                prevKey > 12 && nextKey > 12   ) { // 2
-                if (diffKey === 5.0 || diffKey ===  7.0 ||    // 2a
-                    diffKey === 2.0 || diffKey === 10.0 ||    // 2b
-                    diffKey === 1.0 || diffKey === 11.0   ) { // 2c
-                    skip = 0;
-                }
-            }
-        }
-        if (skip) {
-            engine.setValue("[AutoDJ]", "skip_next", 1.0);
-            engine.setValue("[AutoDJ]", "skip_next", 0.0); // Have to reset manually
-            midiAutoDJ.skips++;
-            if (midiAutoDJ.skips === midiAutoDJ.skipsTillSurrender) {
-                midiAutoDJ.skips = 0;
-                if (midiAutoDJ.adaptiveBpmSearch && midiAutoDJ.currMaxBpmAdj < midiAutoDJ.maxBpmAdjustment-0.1 ) {
-                    // Substracting 0.1 in preceding if-clause to account for potential rounding / float errors
-                    midiAutoDJ.currMaxBpmAdj += midiAutoDJ.maxBpmAdjustment/4;
-                }
-                if (midiAutoDJ.shuffleAfterSkip) {
-                    engine.setValue("[AutoDJ]", "shuffle_playlist", 1.0);
-                    engine.setValue("[AutoDJ]", "shuffle_playlist", 0.0); // Have to reset manually
-                }
-            }
-        } else { // Song selected
-            // if(this.lowChangeRate > 0){
-            //     engine.setValue("[Channel"+ prev +"]", "filterLow", 1);
-            //     engine.setValue("[Channel"+ next +"]", "filterLow", 1);
-            // }
-            if (midiAutoDJ.adaptiveBpmSearch) {
-                midiAutoDJ.currMaxBpmAdj = midiAutoDJ.maxBpmAdjustment/4;
-            }
-            var nextBpmAdjusted = nextBpm;
-            if (midiAutoDJ.bpmSyncFade && shouldSync) {
-                nextBpmAdjusted = prevBpm;
-                if ( diffBpmDouble < diffBpm ) {
-                    if ( nextBpm < prevBpm ) {
-                        nextBpmAdjusted = prevBpm/2;
-                    } else {
-                        nextBpmAdjusted = prevBpm*2;
-                    }
-                }
-            }
-            engine.setValue("[Channel"+next+"]", "bpm", nextBpmAdjusted); // Not inside if-clause to reset in any case
-            
-            // --- PHRASE MATCHING PART 1: Scenario "Intro > Outro" (Seek Ahead) ---
-            var prevOutroStart = engine.getValue("[Channel"+prev+"]", "outro_start_position");
-            var prevTotalSamples = engine.getValue("[Channel"+prev+"]", "track_samples");
-            var nextIntroEnd = engine.getValue("[Channel"+next+"]", "intro_end_position");
-            var nextTotalSamples = engine.getValue("[Channel"+next+"]", "track_samples");
-            
-            if (prevOutroStart > 0 && nextIntroEnd > 0 && nextTotalSamples > 0) {
-                var outroDurationSamples = prevTotalSamples - prevOutroStart;
-                var introDurationSamples = nextIntroEnd; 
-                
-                if (introDurationSamples > outroDurationSamples) {
-                    var diffSamples = introDurationSamples - outroDurationSamples;
-                    var newStartPos = diffSamples / nextTotalSamples;
-                    if (newStartPos < 0.9) {
-                        engine.setValue("[Channel"+next+"]", "playposition", newStartPos);
-                    }
-                }
-            }
-            // ---------------------------------------------------------------------
+midiAutoDJ.prepareTransition = function(prev, next) {
+    var plan = midiAutoDJ.planTransition(prev, next);
+    midiAutoDJ.plan = plan;
 
-        }
-    }
+    // Key advantage of trial and error: keeps code simple, does not mess with queue ordering
+    if (midiAutoDJ.shouldSkip(prev, next, plan)) {
+        midiAutoDJ.log("skip: bpm " + plan.prevBpm + " -> " + plan.nextBpm);
+        midiAutoDJ.doSkip();
+        midiAutoDJ.settleTicks = 0; // Next inspection no sooner than refineDuration
+        return;
+    }
+
+    if (midiAutoDJ.adaptiveBpmSearch) {
+        midiAutoDJ.currMaxBpmAdj = midiAutoDJ.maxBpmAdjustment / 4;
+    }
+
+    // Tempo preset of the idle deck. Always written, so a rate left over from the previous
+    // track can never survive.
+    if (plan.valid) {
+        var presetBpm = plan.nextBpm;
+        if (midiAutoDJ.bpmSync && midiAutoDJ.bpmSyncFade && plan.sync) {
+            presetBpm = plan.nextAdj; // Start at the outgoing tempo; the fade ramps it back
+        }
+        midiAutoDJ.set(next, "bpm", presetBpm);
+    } else {
+        midiAutoDJ.set(next, "rate", 0.0); // Neutral rate; bpm is unknown
+    }
+
+    midiAutoDJ.prepareQuickEffects(prev, next);
+
+    var target = midiAutoDJ.computeSeekTarget(prev, next, plan);
+    if (target >= 0.0) {
+        midiAutoDJ.applySeek(next, target);
+    }
+
+    midiAutoDJ.prepared = 1;
+    midiAutoDJ.log("prepared deck " + next + ": sync=" + plan.sync + " gap=" + plan.pct.toFixed(1) +
+                   "% seek=" + (target >= 0.0 ? target.toFixed(4) : "none"));
+};
+
+midiAutoDJ.shouldSkip = function(prev, next, plan) {
+    var skip = 0;
+    if (plan.valid) {
+        var diffBpm = Math.abs(plan.nextBpm - plan.prevBpm);
+        var diffBpmDouble = 0; // diffBpm, with bpm of ONE track doubled
+        // Note: Where appropriate, Mixxx will automatically match two beats to one.
+        if (plan.nextBpm < plan.prevBpm) {
+            diffBpmDouble = Math.abs(2 * plan.nextBpm - plan.prevBpm);
+        } else {
+            diffBpmDouble = Math.abs(2 * plan.prevBpm - plan.nextBpm);
+        }
+        if (diffBpm > midiAutoDJ.currMaxBpmAdj && diffBpmDouble > midiAutoDJ.currMaxBpmAdj) {
+            skip = 1;
+        }
+    }
+    if (midiAutoDJ.careAboutKey && !skip) {
+        skip = midiAutoDJ.isKeyCompatible(prev, next) ? 0 : 1;
+    }
+    return skip;
+};
+
+// Harmonic mixing by key:
+//   Mixxx internal numbering is based on Traditional key notation:
+//   Major keys: C = 1, Db = 2, D = 3, Eb     = 4, E = 5, F = 6, F#/Gb= 7, G = 8, Ab = 9, A =10, Bb =11, B =12.
+//   Minor keys: Cm=13, C#m=14, Dm=15, D#m/Ebm=16, Em=17, Fm=18, F#m  =19, Gm=20, G#m=21, Am=22, Bbm=23, Bm=24.
+//   Compatible if either
+//     1a difference is 0.0 (equal key)
+//     1b difference corresponds to harmonic switch of tonality (major/minor at same position in circle of fifths)
+//     2  both are of same tonality, and
+//     2a difference corresponds to neighbours in the circle of fifths
+//     2b difference corresponds to two  steps         clockwise in circle of fifths (energy mix)
+//     2c difference corresponds to five steps counter-clockwise in circle of fifths (energy mix)
+midiAutoDJ.isKeyCompatible = function(prev, next) {
+    var prevKey = midiAutoDJ.get(prev, "key");
+    var nextKey = midiAutoDJ.get(next, "key");
+    var diffKey = Math.abs(prevKey - nextKey);
+    var smallKey = Math.min(prevKey, nextKey);
+    var largeKey = Math.max(prevKey, nextKey);
+
+    if (diffKey === 0.0) { // 1a
+        return true;
+    }
+    if (smallKey < 13 && largeKey > 12 &&                // 1b
+        ((smallKey < 4 && diffKey === 21.0) ||
+         (smallKey > 3 && diffKey === 9.0))) {
+        return true;
+    }
+    if ((prevKey < 13 && nextKey < 13) || (prevKey > 12 && nextKey > 12)) { // 2
+        if (diffKey === 5.0 || diffKey === 7.0 ||        // 2a
+            diffKey === 2.0 || diffKey === 10.0 ||       // 2b
+            diffKey === 1.0 || diffKey === 11.0) {       // 2c
+            return true;
+        }
+    }
+    return false;
+};
+
+midiAutoDJ.doSkip = function() {
+    engine.setValue("[AutoDJ]", "skip_next", 1.0);
+    engine.setValue("[AutoDJ]", "skip_next", 0.0); // Have to reset manually
+    midiAutoDJ.skips++;
+    if (midiAutoDJ.skipsTillSurrender > 0 && midiAutoDJ.skips >= midiAutoDJ.skipsTillSurrender) {
+        midiAutoDJ.skips = 0;
+        if (midiAutoDJ.adaptiveBpmSearch && midiAutoDJ.currMaxBpmAdj < midiAutoDJ.maxBpmAdjustment - 0.1) {
+            // Subtracting 0.1 to account for potential rounding / float errors
+            midiAutoDJ.currMaxBpmAdj += midiAutoDJ.maxBpmAdjustment / 4;
+        }
+        if (midiAutoDJ.shuffleAfterSkip) {
+            engine.setValue("[AutoDJ]", "shuffle_playlist", 1.0);
+            engine.setValue("[AutoDJ]", "shuffle_playlist", 0.0); // Have to reset manually
+        }
+    }
+};
+
+midiAutoDJ.prepareQuickEffects = function(prev, next) {
+    if (!midiAutoDJ.fadeQuickEffect) {
+        return;
+    }
+    var dir = midiAutoDJ.reverseQuickEffect ? -1.0 : 1.0;
+    // To prepare for next fade
+    engine.setValue(midiAutoDJ.quickEffectGroup(next), "super1", 0.5 + dir * midiAutoDJ.fadeRange / 2.0);
+    engine.setValue(midiAutoDJ.quickEffectGroup(prev), "super1", 0.5);
+};
+
+// ---------------------------------------------------------------------------
+// Phrase matching (intro > outro: start the incoming track further into its intro)
+// ---------------------------------------------------------------------------
+
+// Returns the fractional play position for the incoming deck, or -1 if no seek is needed.
+// All positions are in samples. Real durations scale with the playback rate, so the outro
+// length is converted into incoming-track samples using the rate ratio of both decks.
+midiAutoDJ.computeSeekTarget = function(prev, next, plan) {
+    if (!midiAutoDJ.phraseSeek) {
+        return -1.0;
+    }
+    var outroStart = midiAutoDJ.get(prev, "outro_start_position");
+    var outroEndRaw = midiAutoDJ.get(prev, "outro_end_position");
+    var prevTotal = midiAutoDJ.get(prev, "track_samples");
+    var introStartRaw = midiAutoDJ.get(next, "intro_start_position");
+    var introEnd = midiAutoDJ.get(next, "intro_end_position");
+    var nextTotal = midiAutoDJ.get(next, "track_samples");
+
+    if (!(outroStart > 0) || !(introEnd > 0) || !(prevTotal > 0) || !(nextTotal > 0)) {
+        return -1.0; // Missing cue data
+    }
+
+    // Use the outro end cue if present (trailing silence would distort the length otherwise)
+    var outroEnd = (outroEndRaw > outroStart) ? outroEndRaw : prevTotal;
+    var introBegin = (introStartRaw > 0) ? introStartRaw : 0; // Mixxx starts the track here
+    var outroSamples = outroEnd - outroStart;
+
+    var ratePrev = midiAutoDJ.get(prev, "rate_ratio");
+    if (!(ratePrev > 0)) {
+        ratePrev = 1.0;
+    }
+    var rateNext = 1.0;
+    if (midiAutoDJ.bpmSync && plan.valid && plan.sync) {
+        if (midiAutoDJ.bpmSyncFade) {
+            rateNext = plan.nextAdj / plan.nextBpm; // Incoming starts at the outgoing tempo
+        } else {
+            ratePrev = ratePrev * (plan.g * plan.nextBpm) / plan.prevBpm; // Outgoing is pulled to the incoming tempo
+        }
+    }
+
+    // Real time equality: (introEnd - start) / rateNext == outroSamples / ratePrev
+    var startSamples = introEnd - outroSamples * rateNext / ratePrev;
+    if (startSamples <= introBegin) {
+        return -1.0; // Intro is not longer than the outro; Mixxx aligns this case itself
+    }
+    var target = startSamples / nextTotal;
+    if (target >= 0.9) {
+        return -1.0; // Implausible, ignore
+    }
+    return target;
+};
+
+midiAutoDJ.applySeek = function(next, target) {
+    midiAutoDJ.set(next, "playposition", target);
+    midiAutoDJ.seekTarget = target;
+    midiAutoDJ.seekPending = midiAutoDJ.snapSeekToBeat ? 1 : 0;
+    midiAutoDJ.seekRetries = 0;
+};
+
+// Beat snap (one tick after the seek, when the beat controls have been updated), then verify
+// that Mixxx did not move the idle deck elsewhere. Limited retries, never an endless fight.
+midiAutoDJ.maintainSeek = function(next) {
+    if (midiAutoDJ.seekTarget < 0.0 || midiAutoDJ.isPlaying(next)) {
+        return;
+    }
+    var total = midiAutoDJ.get(next, "track_samples");
+    var duration = midiAutoDJ.get(next, "duration");
+
+    if (midiAutoDJ.seekPending) {
+        midiAutoDJ.seekPending = 0;
+        var beat = midiAutoDJ.get(next, "beat_closest");
+        if (beat > 0 && total > 0) {
+            var snapped = beat / total;
+            if (Math.abs(snapped - midiAutoDJ.seekTarget) * duration < 2.0) { // Sanity check
+                midiAutoDJ.set(next, "playposition", snapped);
+                midiAutoDJ.seekTarget = snapped;
+                midiAutoDJ.log("seek snapped to beat: " + snapped.toFixed(4));
+            }
+        }
+        return;
+    }
+
+    if (midiAutoDJ.seekRetries < 3) {
+        var pos = midiAutoDJ.get(next, "playposition");
+        if (Math.abs(pos - midiAutoDJ.seekTarget) * duration > 1.0) {
+            midiAutoDJ.seekRetries++;
+            midiAutoDJ.set(next, "playposition", midiAutoDJ.seekTarget);
+            midiAutoDJ.log("seek re-applied (" + midiAutoDJ.seekRetries + ")");
+        }
+    }
+};
+
+// ---------------------------------------------------------------------------
+// FADING
+// ---------------------------------------------------------------------------
+
+midiAutoDJ.startFade = function(prev, next) {
+    midiAutoDJ.fading = 1;
+    midiAutoDJ.fadeProgress = 0.0;
+    midiAutoDJ.syncing = 0;
+    midiAutoDJ.syncDone = 0;
+    midiAutoDJ.plan = midiAutoDJ.planTransition(prev, next);
+
+    // Mixxx may reposition the incoming deck when it starts it. If it ended up behind the
+    // phrase seek target, correct it once, right at the start where it is still quiet.
+    if (midiAutoDJ.seekTarget >= 0.0) {
+        var pos = midiAutoDJ.get(next, "playposition");
+        var duration = midiAutoDJ.get(next, "duration");
+        midiAutoDJ.log("fade start: incoming pos " + pos.toFixed(4) + ", seek target " + midiAutoDJ.seekTarget.toFixed(4));
+        if ((midiAutoDJ.seekTarget - pos) * duration > 1.0) {
+            midiAutoDJ.set(next, "playposition", midiAutoDJ.seekTarget);
+            midiAutoDJ.log("seek re-applied at fade start");
+        }
+    }
+    midiAutoDJ.seekTarget = -1.0;
+    midiAutoDJ.seekPending = 0;
+    midiAutoDJ.log("fade start: " + prev + " -> " + next + ", sync=" + midiAutoDJ.plan.sync);
+};
+
+// One deck has stopped: roles were already updated, prevDeck is the surviving deck.
+midiAutoDJ.endFade = function() {
+    var survivor = midiAutoDJ.prevDeck;
+    var other = 3 - survivor;
+    midiAutoDJ.fading = 0;
+    midiAutoDJ.fadeProgress = 0.0;
+    midiAutoDJ.syncing = 0;
+    midiAutoDJ.syncDone = 0;
+
+    // Avoid time stretching indefinitely due to an ever so slight residual offset in BPM float
+    midiAutoDJ.disableSync();
+    if (midiAutoDJ.bpmSyncFade) {
+        var fileBpm = midiAutoDJ.get(survivor, "file_bpm");
+        if (fileBpm > 0) {
+            midiAutoDJ.set(survivor, "bpm", fileBpm);
+        }
+    }
+
+    // Bass is always restored after a mix, even if the queue is empty
+    if (midiAutoDJ.bassCut) {
+        midiAutoDJ.set(1, "filterLow", 1.0);
+        midiAutoDJ.set(2, "filterLow", 1.0);
+    }
+    midiAutoDJ.prepareQuickEffects(survivor, other);
+
+    // Force a fresh inspection of whatever Mixxx loads into the free deck next
+    midiAutoDJ.lastSig = "";
+    midiAutoDJ.prepared = 0;
+    midiAutoDJ.settleTicks = 0;
+    midiAutoDJ.log("fade end, deck " + survivor + " plays alone");
+};
+
+midiAutoDJ.handleFade = function(prev, next) {
+    var progress = midiAutoDJ.readProgress(next);
+    if (midiAutoDJ.hardCutAtIntroEnd) {
+        midiAutoDJ.applyHardCut(next);
+        progress = midiAutoDJ.fadeProgress;
+    }
+    midiAutoDJ.applyBassCut(prev, next, progress);
+    midiAutoDJ.updateSync(prev, next, progress);
+    midiAutoDJ.updateKey(prev, next, progress);
+    midiAutoDJ.updateQuickEffects(prev, next, progress);
+};
+
+// Crossfade progress 0.0 .. 1.0 from the crossfader position. Latched, so it never moves
+// backwards within one fade (guards against other writers on the crossfader).
+midiAutoDJ.readProgress = function(next) {
+    var progress = (engine.getValue("[Master]", "crossfader") + 1.0) / 2.0; // 0.0 .. 1.0
+    if (next === 1) {
+        progress = 1.0 - progress;
+    }
+    if (progress > midiAutoDJ.fadeProgress) {
+        midiAutoDJ.fadeProgress = progress;
+    }
+    return midiAutoDJ.fadeProgress;
+};
+
+// Optional: force the crossfader to the incoming deck as soon as its intro has ended.
+midiAutoDJ.applyHardCut = function(next) {
+    var introEnd = midiAutoDJ.get(next, "intro_end_position");
+    var total = midiAutoDJ.get(next, "track_samples");
+    if (introEnd > 0 && total > 0 && midiAutoDJ.get(next, "playposition") > introEnd / total) {
+        engine.setValue("[Master]", "crossfader", (next === 1) ? -1.0 : 1.0);
+        midiAutoDJ.fadeProgress = 1.0;
+    }
+};
+
+midiAutoDJ.applyBassCut = function(prev, next, progress) {
+    if (!midiAutoDJ.bassCut) {
+        return;
+    }
+    var span = Math.max(0.01, midiAutoDJ.bassCutEnd - midiAutoDJ.bassCutStart);
+    var t = midiAutoDJ.clamp((progress - midiAutoDJ.bassCutStart) / span, 0.0, 1.0);
+    midiAutoDJ.set(prev, "filterLow", 1.0 - t);
+    if (midiAutoDJ.bassCutIncoming) {
+        midiAutoDJ.set(next, "filterLow", t);
+    }
+};
+
+midiAutoDJ.updateSync = function(prev, next, progress) {
+    var plan = midiAutoDJ.plan;
+    if (!midiAutoDJ.bpmSync || !plan || !plan.valid || !plan.sync) {
+        return;
+    }
+
+    // Note: In order to get BPM to sync, but not key, and to get beats aligned nicely,
+    //       sync_mode is set explicitly: follower first, then leader (Mixxx would sanity-adjust
+    //       it too late otherwise). syncing/syncDone make sure this happens only once per fade.
+    if (progress > midiAutoDJ.releaseSyncAt && midiAutoDJ.syncing) {
+        // Beat phases should be synchronised by now, so let's release the lock again
+        midiAutoDJ.syncing = 0;
+        midiAutoDJ.syncDone = 1;
+        midiAutoDJ.disableSync();
+        midiAutoDJ.log("sync released at progress " + progress.toFixed(2));
+    } else if (progress < midiAutoDJ.releaseSyncAt && !midiAutoDJ.syncing && !midiAutoDJ.syncDone) {
+        if (midiAutoDJ.bpmSyncFade) {
+            midiAutoDJ.syncing = 1;
+            midiAutoDJ.set(next, "sync_mode", 1.0);
+            midiAutoDJ.set(prev, "sync_mode", 2.0);
+            midiAutoDJ.set(next, "sync_enabled", 1.0);
+            midiAutoDJ.log("sync engaged (slow ramp)");
+        } else if (midiAutoDJ.get(prev, "beat_active")) { // Beat synchronise this case, sounds less harsh
+            midiAutoDJ.syncing = 1;
+            midiAutoDJ.set(prev, "sync_mode", 1.0);
+            midiAutoDJ.set(next, "sync_mode", 2.0);
+            midiAutoDJ.set(prev, "sync_enabled", 1.0);
+            midiAutoDJ.log("sync engaged (abrupt)");
+        }
+    }
+
+    if (midiAutoDJ.bpmSyncFade && midiAutoDJ.syncing) {
+        // This is not linear; incremental adjustments start and end slowly.
+        // The outgoing deck ramps towards the incoming tempo, the incoming deck follows it.
+        var current = midiAutoDJ.get(prev, "bpm");
+        var target = plan.g * plan.nextBpm; // Incoming tempo in the beat domain of the outgoing track
+        midiAutoDJ.set(prev, "bpm", current + 0.25 * progress * (target - current));
+    }
+};
+
+midiAutoDJ.updateKey = function(prev, next, progress) {
+    // Delay key adjustment until past 75% of fading.
+    if (midiAutoDJ.adjustKey && progress > 0.75 && midiAutoDJ.get(prev, "beat_active")) {
+        midiAutoDJ.set(prev, "key", midiAutoDJ.get(next, "key")); // Mixxx handles the details
+    }
+};
+
+midiAutoDJ.updateQuickEffects = function(prev, next, progress) {
+    if (!midiAutoDJ.fadeQuickEffect) {
+        return;
+    }
+    // Non-reversed: outgoing 0.5 -> 0.5 - range/2, incoming 0.5 + range/2 -> 0.5
+    // Reversed:     outgoing 0.5 -> 0.5 + range/2, incoming 0.5 - range/2 -> 0.5
+    var dir = midiAutoDJ.reverseQuickEffect ? -1.0 : 1.0;
+    var half = midiAutoDJ.fadeRange / 2.0;
+    engine.setValue(midiAutoDJ.quickEffectGroup(prev), "super1", 0.5 - dir * half * progress);
+    engine.setValue(midiAutoDJ.quickEffectGroup(next), "super1", 0.5 + dir * half * (1.0 - progress));
 };

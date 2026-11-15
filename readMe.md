@@ -1,34 +1,32 @@
 # midiAutoDJ with Hybrid Phrase-Matching
 
-This is a modified version of the original [`midiAutoDJ`](https://www.mixxx.org/forums/viewtopic.php?f=7&t=8318) script (by Sophia Herzog & Stephen Larroque). It introduces a **Hybrid Mixing Engine** that decides whether to beatmatch or simply fade based on tempo differences, and adds **Automatic Phrase Matching** to align intros and outros perfectly.
+This is a modified version of the original [`midiAutoDJ`](https://www.mixxx.org/forums/viewtopic.php?f=7&t=8318) script (by Sophia Herzog & Stephen Larroque). It adds a **Hybrid Mixing Engine** that decides whether to beatmatch or simply fade based on the relative tempo gap, and **Automatic Phrase Matching** to align intros and outros.
 
 ## Key Features
 
 ### 1. Hybrid Sync Logic
 
-Standard Auto DJ scripts force every song to sync, often leading to "Chipmunk" or "Monster" vocals when BPM differences are large.
-
-- **Small BPM Gap (e.g., 120 → 124):** The script acts as a sync engine. It pitches the tracks to match beats perfectly.
-
-- **Large BPM Gap (e.g., 100 → 140):** The script acts as a radio fader. It disables sync and fades the new track in at its original tempo to preserve the musical quality.
+- **Small tempo gap (default up to 8 %, e.g. 120 → 128):** The script syncs. The outgoing track is slowly pitched towards the incoming tempo, the incoming track follows. After the fade the incoming track plays at its original tempo again.
+- **Large tempo gap (e.g. 100 → 140):** The script does not touch the tempo and fades at the original tempo.
+- The gap is **relative** (percent), and half/double time counts as a match (70 vs 140 BPM is a gap of 0 %).
+- Tracks without analysed BPM are faded plainly, their tempo is never touched.
 
 ### 2. Automatic Phrase Matching
 
-The script analyzes the **Intro** and **Outro** lengths of your tracks (requires analyzed tracks in Mixxx).
+Requires analysed tracks with Intro/Outro cues in Mixxx.
 
-- **Scenario A (Intro > Outro):** The script automatically seeks ahead in the new track so that the Intro ends exactly when the old track's Outro finishes (The Drop happens on time).
+- **Intro longer than Outro:** The script starts the new track further into its intro, so that the intro ends exactly when the old track's outro ends (the drop lands on time). The calculation respects the playback rate of both decks, uses the outro end cue if present, and snaps to the closest beat.
+- **Outro longer than Intro:** Handled natively by Mixxx in "Fade at Outro Start" mode (it cuts off the end of the longer outro). Optionally the script can force the crossfader instead, see `hardCutAtIntroEnd`.
 
-- **Scenario B (Outro > Intro):** The script performs a hard cut as soon as the new track's Intro finishes, preventing energy dips.
+### 3. State machine, no permanent writes
 
-### 3. "Ghost Sync" Prevention
-
-Includes logic to aggressively reset sync states after every transition. This prevents the "Pitch Jump" artifact, where a playing track suddenly changes tempo when a new track is loaded into the idle deck.
+The script distinguishes IDLE (one deck plays) and FADING (both play). A newly loaded track is inspected **once** (skip check, tempo preset, phrase seek). Cleanup (sync off, bass, quick effects, tempo reset) runs once when a fade ends. Manual changes on the playing deck (pitch, EQ) are therefore no longer overwritten twice a second.
 
 ### 4. Smarter EQ & Fader Handling
 
-- **Bass Reset Fix:** Ensures Low/Bass EQs are always reset to center after a mix, even if the queue is empty.
-
-- **Startup Safety:** Removed the annoying default behavior of forcing the Crossfader to the left on startup.
+- **Bass cut tied to crossfade progress**, so it scales with the transition length. Optional bass swap for the incoming deck.
+- **Clean hand-over:** Disabling Auto DJ releases sync, bass cut and quick effects on both decks, even in the middle of a fade.
+- The crossfader is not forced on startup.
 
 ---
 
@@ -36,79 +34,75 @@ Includes logic to aggressively reset sync states after every transition. This pr
 
 **FOR THIS SCRIPT TO WORK, YOU MUST ADJUST MIXXX SETTINGS!**
 
-The Phrase-Matching logic relies on Mixxx triggering the transition at a specific moment. Go to **Options -> Preferences -> Auto DJ** and set:
+Go to **Options -> Preferences -> Auto DJ** and set:
 
-1. **Transition Mode:** Set to **"Fade at Outro Start"**.
-   
-   - *Reason:* The script needs a fixed reference point (the start of the Outro cue).
-
-2. **Default Transition Duration:** Set to **20 Seconds** (or higher).
-   
-   - *Reason:* Do not set this to the length you *want* the fade to be. Set it to the **maximum possible** length of your Intros.
-   
-   - *How it works:* The script acts as a limiter. If you set 20s, but the tracks only have a 5s overlap, the script will force the transition to end after 5s. If you set this too low (e.g., 5s), Mixxx will cut the mix before the script can do its magic.
+1. **Transition Mode:** **"Fade at Outro Start"**
+   - The script needs a fixed reference point (the start of the Outro cue).
+2. **Default Transition Duration:** **20 Seconds** (or higher).
+   - Used by Mixxx for tracks without intro/outro cues. With cues, Mixxx derives the length from them.
+3. Keep the queue filled (re-queue or random queue), otherwise the last track plays out.
 
 ---
 
 ## Installation
 
-1. **Download** the `.js` and `.xml` files from this repository.
-
-2. Open **Mixxx**.
-
-3. Go to **Options -> Preferences -> Controllers**.
-
-4. Click the **"Open User Mapping Folder"** button.
-
-5. Copy the `midiAutoDJ.js` and `midiAutoDJ.xml` files into that folder.
-
-6. **Virtual MIDI Port:**
-   
-   - **Windows:** Install [loopMIDI](https://www.tobias-erichsen.de/software/loopmidi.html). Create a port named "midiAutoDJ".
-   
+1. Download `midiAutoDJ-scripts.js` and `midiAutoDJ-scripts.midi.xml`.
+2. Open **Mixxx** -> **Options -> Preferences -> Controllers** -> **Open User Mapping Folder**.
+3. Copy both files into that folder.
+4. **Virtual MIDI Port:**
+   - **Windows:** Install [loopMIDI](https://www.tobias-erichsen.de/software/loopmidi.html) and create a port named "midiAutoDJ".
    - **Mac/Linux:** Create a virtual MIDI port via your OS tools.
-
-7. In Mixxx **Controllers** preferences, select your virtual MIDI port on the left.
-
-8. In the **"Load Mapping"** dropdown, select `midiAutoDJ`.
-
-9. Click **Apply** and **OK**.
-
-10. **Restart Mixxx** (Important!).
+5. Select the virtual MIDI port, load the mapping `midiAutoDJ`, **Apply**, **OK**.
+6. **Restart Mixxx.**
 
 ---
 
 ## Script Configuration (Variables)
 
-You can tweak the behavior by editing the top section of `midiAutoDJ.js`.
+All options are at the top of `midiAutoDJ-scripts.js`.
 
-| Variable                       | Default | Description                                                                                           |
-| ------------------------------ | ------- | ----------------------------------------------------------------------------------------------------- |
-| `midiAutoDJ.maxBpmAdjustment`  | `300`   | Maximum allowed BPM difference to accept a track (set high to allow genre changes).                   |
-| `midiAutoDJ.pitchLimit`        | `40`    | **The Hybrid Threshold.** <br>Diff < 40: **SYNC** (Beatmatch). <br>Diff > 40: **FADE** (No Pitching). |
-| `midiAutoDJ.adaptiveBpmSearch` | `0`     | Set to `1` to force the script to look for close BPM matches first.                                   |
-| `midiAutoDJ.bpmSync`           | `1`     | Master switch for beatmatching logic.                                                                 |
+| Variable | Default | Description |
+| --- | --- | --- |
+| `maxBpmAdjustment` | `300` | Maximum BPM difference to accept a track (tracks above are skipped). |
+| `pitchLimitPercent` | `8.0` | **Hybrid threshold in percent.** Gap <= limit: SYNC. Gap > limit: plain FADE. Replaces the old absolute `pitchLimit`. |
+| `bpmSync` | `1` | Master switch for beatmatching. |
+| `bpmSyncFade` | `1` | `1`: slow tempo ramp. `0`: abrupt sync at the first beat. |
+| `releaseSyncAt` | `0.75` | Fade progress where the sync lock is released. `1.0` keeps it until the fade ends. |
+| `adaptiveBpmSearch` | `0` | Look for close BPM matches first, widen after `skipsTillSurrender` skips. |
+| `shuffleAfterSkip` | `0` | Shuffle the queue after `skipsTillSurrender` skips. |
+| `skipsTillSurrender` | `0` | `0` disables the widen/shuffle logic. |
+| `careAboutKey` / `adjustKey` | `0` / `0` | Harmonic track selection / key adjustment late in the fade. |
+| `fadeQuickEffect`, `reverseQuickEffect`, `fadeRange` | `1`, `0`, `0.25` | Quick effect filter fade. |
+| `bassCut` | `1` | Cut the outgoing bass during the fade. |
+| `bassCutStart` / `bassCutEnd` | `0.25` / `0.6` | Fade progress range of the bass cut. Replaces the old `lowChangeRate`. |
+| `bassCutIncoming` | `0` | `1`: incoming deck starts without bass and gets it back over the same range. |
+| `phraseSeek` | `1` | Start the incoming track further into a longer intro (needs cues). |
+| `snapSeekToBeat` | `1` | Snap the phrase seek to the closest beat. |
+| `hardCutAtIntroEnd` | `0` | **`0`: native, Mixxx alone drives the crossfader.** `1`: script forces the crossfader to the incoming deck when its intro has ended. |
+| `refineDuration` / `sleepDuration` | `500` / `200` | Settle time before inspecting a new track / timer interval (ms). |
+| `debug` | `0` | `1`: log decisions (gap, sync, seek, fade start/end) to the Mixxx log. |
 
 ---
 
 ## Usage
 
 1. Add tracks to the Auto DJ queue.
+2. Ensure tracks have **Analyzed BPM** and (recommended) **Intro/Outro Cue Points**.
+3. Click **"Enable Auto DJ"**.
+4. To intervene manually: disable Auto DJ. The script stops and releases sync, bass cut and quick effects on both decks.
 
-2. Ensure tracks have **Analyzed BPM** and (optional but recommended) **Intro/Outro Cue Points**.
+## Verifying on your setup
 
-3. Click the **"Enable Auto DJ"** button in Mixxx.
+Set `midiAutoDJ.debug = 1` and watch the log during a few transitions:
 
-4. To intervene manually: Simply disable Auto DJ. The script shuts down immediately and releases control of the mixer.
+- `prepared deck N: ... seek=...` shows the gap and the phrase seek target.
+- `fade start: incoming pos ..., seek target ...` shows whether Mixxx kept the seek. If the position is far behind the target, the script re-applies it once.
+- `sync engaged` / `sync released` show the sync window.
 
 ---
 
 ## Credits
 
 - Original Author: **Sophia Herzog** (2016-2017)
-
 - Update to Mixxx 2.3: **Stephen Larroque** (2021)
-
-- Hybrid/Phrase-Matching Mod: **budul100** (2025)
-
-
+- Hybrid/Phrase-Matching Mod and state machine rewrite: **budul100** (2025)
