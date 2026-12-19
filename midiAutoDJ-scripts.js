@@ -28,6 +28,15 @@
         FADING : both decks play. Crossfader progress drives sync, bass cut, quick effect.
         The transition IDLE -> FADING and back is edge-triggered; cleanup runs once per edge.
 
+        Rules that keep the sound clean:
+        - Filter and bass of a deck are only ever non-neutral while a transition runs (crossfader moving).
+          The waiting deck stays neutral, both decks are reset when a transition ends or Auto DJ is
+          switched off. A deck that becomes audible without a transition (single track) sounds normal.
+        - The Quick Effect button of a deck (mixer section) is the live switch of the transition filter:
+          switched off on a deck, the script leaves that deck's filter alone (respectQuickEffectButton).
+        - The user decides the start position of the waiting deck: a position set by hand on the stopped
+          deck is remembered and restored when Mixxx starts the deck. It beats the phrase seek.
+
     Usage:
      1. Configure script options to your liking (see below)
      2. Install a virtual midi port/controller, eg, loopMIDI on Windows.
@@ -118,6 +127,13 @@ midiAutoDJ.fadeRange = 0.25;        // How far the Quick Effect knob should turn
                                     // 0.0: No fade at all; 0.5: out to 25% / in from 75%; 1.0: full range.
                                     // Unit: Float; Range: 0.0 to 1.0
 
+midiAutoDJ.respectQuickEffectButton = 1; // LIVE SWITCH IN THE MIXXX UI: 1 = the script only fades the filter of a deck
+                                    // while that deck's Quick Effect button (the on/off button next to the
+                                    // filter knob in the mixer section) is switched on. Switch it off on both
+                                    // decks to get no transition filter at all, without touching this file.
+                                    // 0 = ignore the buttons.
+                                    // Unit: Binary
+
 // Bass cut (tied to crossfade progress, so it scales with the transition length)
 midiAutoDJ.bassCut = 1;             // Cut the low EQ of the outgoing deck during the fade (1) or not (0).
                                     // Unit: Binary
@@ -157,6 +173,12 @@ midiAutoDJ.refineDuration = 500;    // Time a newly loaded track must stay uncha
 midiAutoDJ.sleepDuration = 200;     // Timer interval. Keep it low for best results.
                                     // Unit: Milliseconds
 
+midiAutoDJ.statusControl = null;    // Optional status output for a skin element, as [group, key], e.g.
+                                    // ["[Skin]", "midiAutoDJ_active"]. The control must be defined by the skin
+                                    // (Mixxx scripts cannot create controls). Leave null if unused.
+                                    // Values written: 0 = script off, 1 = armed (Auto DJ on), 2 = transition running.
+                                    // Unit: Array or null
+
 midiAutoDJ.debug = 0;               // 1: Log decisions to the Mixxx log (controller debug output).
                                     // Unit: Binary
 
@@ -177,12 +199,20 @@ midiAutoDJ.syncDone = 0;            // 1 signifies sync was already used (and re
 midiAutoDJ.plan = null;             // Tempo plan of the current transition
 midiAutoDJ.skips = 0;               // Counts skips since last shuffle
 midiAutoDJ.currMaxBpmAdj = midiAutoDJ.maxBpmAdjustment; // Current maximum BPM adjustment in adaptive search
-midiAutoDJ.lastSig = "";            // Signature of the deck pair inspected last
+midiAutoDJ.lastSig = "";            // Signature of the loaded tracks (samples + bpm) inspected last
+midiAutoDJ.lastCueSig = "";         // Signature of the intro/outro cues of both decks inspected last
+midiAutoDJ.lastSkipSig = "";        // Track signature at the last skip; the same pair is never skipped twice
 midiAutoDJ.settleTicks = 0;         // Timer cycles since the signature last changed
 midiAutoDJ.prepared = 0;            // 1 signifies the idle deck was inspected and prepared
 midiAutoDJ.seekTarget = -1.0;       // Fractional play position of the phrase seek; -1 = none
 midiAutoDJ.seekPending = 0;         // 1 signifies the beat snap is still to be done
 midiAutoDJ.seekRetries = 0;         // Counts re-applications of the seek
+midiAutoDJ.seekAge = 0;             // Timer cycles since the seek was written
+midiAutoDJ.seekDeck = 0;            // Deck the script has moved by a phrase seek; 0 = none
+midiAutoDJ.seekOrigin = -1.0;       // Play position of that deck before the seek; -1 = unknown
+midiAutoDJ.idlePos = -1.0;          // Last known play position of the waiting deck (written or seen by the script)
+midiAutoDJ.manualPos = -1.0;        // Start position chosen by the user on the waiting deck; -1 = none
+midiAutoDJ.playConnections = [];    // Connections to [ChannelN],play
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -218,6 +248,32 @@ midiAutoDJ.log = function(message) {
     }
 };
 
+// 0 = script off, 1 = armed, 2 = transition running. No-op unless a skin control is configured.
+midiAutoDJ.setStatus = function(state) {
+    if (midiAutoDJ.statusControl) {
+        engine.setValue(midiAutoDJ.statusControl[0], midiAutoDJ.statusControl[1], state);
+    }
+};
+
+// Filter and bass of a deck back to neutral (Quick Effect centred, low EQ at unity).
+// The script only ever leaves a non-neutral value on a deck while a transition is running.
+midiAutoDJ.neutralizeDeck = function(deck) {
+    if (midiAutoDJ.bassCut) {
+        midiAutoDJ.set(deck, "filterLow", 1.0);
+    }
+    if (midiAutoDJ.fadeQuickEffect) {
+        engine.setValue(midiAutoDJ.quickEffectGroup(deck), "super1", 0.5);
+    }
+};
+
+// The Quick Effect button of a deck doubles as live switch for the transition filter.
+midiAutoDJ.quickEffectOn = function(deck) {
+    if (!midiAutoDJ.respectQuickEffectButton) {
+        return true;
+    }
+    return engine.getValue(midiAutoDJ.quickEffectGroup(deck), "enabled") > 0;
+};
+
 // ---------------------------------------------------------------------------
 // Lifecycle (called by Mixxx)
 // ---------------------------------------------------------------------------
@@ -231,6 +287,14 @@ midiAutoDJ.init = function(id) { // Called by Mixxx
     }
 
     // The crossfader is intentionally left untouched at startup.
+
+    // Reacts the instant a deck starts, to restore a start position the user has chosen
+    for (var d = 1; d <= 2; d++) {
+        var connection = engine.makeConnection(midiAutoDJ.group(d), "play", midiAutoDJ.onPlay);
+        if (connection) {
+            midiAutoDJ.playConnections.push(connection);
+        }
+    }
 
     midiAutoDJ.syncConnection = engine.makeConnection("[AutoDJ]", "enabled", midiAutoDJ.toggle);
     if (midiAutoDJ.syncConnection) {
@@ -249,8 +313,13 @@ midiAutoDJ.shutdown = function(id) { // Called by Mixxx
         midiAutoDJ.syncConnection.disconnect();
         midiAutoDJ.syncConnection = null;
     }
+    for (var i = 0; i < midiAutoDJ.playConnections.length; i++) {
+        midiAutoDJ.playConnections[i].disconnect();
+    }
+    midiAutoDJ.playConnections = [];
     midiAutoDJ.connected = 0;
     midiAutoDJ.stopTimer();
+    midiAutoDJ.setStatus(0);
 };
 
 midiAutoDJ.startTimer = function() {
@@ -276,19 +345,17 @@ midiAutoDJ.toggle = function(value, group, control) { // Called by signal connec
         midiAutoDJ.resetState();
         midiAutoDJ.releaseControls();
         midiAutoDJ.startTimer();
+        midiAutoDJ.setStatus(1);
         midiAutoDJ.log("Auto DJ enabled");
     } else {
         midiAutoDJ.stopTimer();
         // Hand a clean mixer back to the user, even if a fade was in progress
         midiAutoDJ.releaseControls();
-        midiAutoDJ.resetState();
 
-        // Reset play position of stopped decks (they may still sit at a phrase seek position)
-        for (var deck = 1; deck <= 2; deck++) {
-            if (!midiAutoDJ.isPlaying(deck)) {
-                midiAutoDJ.set(deck, "playposition", 0.0);
-            }
-        }
+        // Put a stopped deck back where it was if the script (and not the user) moved it by a phrase seek
+        midiAutoDJ.revertSeek(midiAutoDJ.seekDeck);
+        midiAutoDJ.resetState();
+        midiAutoDJ.setStatus(0);
         midiAutoDJ.log("Auto DJ disabled");
     }
 };
@@ -301,23 +368,30 @@ midiAutoDJ.resetState = function() {
     midiAutoDJ.syncDone = 0;
     midiAutoDJ.plan = null;
     midiAutoDJ.lastSig = "";
+    midiAutoDJ.lastCueSig = "";
+    midiAutoDJ.lastSkipSig = "";
     midiAutoDJ.settleTicks = 0;
     midiAutoDJ.prepared = 0;
+    midiAutoDJ.clearSeek();
+    midiAutoDJ.seekDeck = 0;
+    midiAutoDJ.seekOrigin = -1.0;
+    midiAutoDJ.idlePos = -1.0;
+    midiAutoDJ.manualPos = -1.0;
+};
+
+// Forgets the pending phrase seek (not the origin, which is needed to undo it)
+midiAutoDJ.clearSeek = function() {
     midiAutoDJ.seekTarget = -1.0;
     midiAutoDJ.seekPending = 0;
     midiAutoDJ.seekRetries = 0;
+    midiAutoDJ.seekAge = 0;
 };
 
 // Neutralises everything the script may have touched on the mixer
 midiAutoDJ.releaseControls = function() {
     midiAutoDJ.disableSync();
     for (var deck = 1; deck <= 2; deck++) {
-        if (midiAutoDJ.bassCut) {
-            midiAutoDJ.set(deck, "filterLow", 1.0);
-        }
-        if (midiAutoDJ.fadeQuickEffect) {
-            engine.setValue(midiAutoDJ.quickEffectGroup(deck), "super1", 0.5);
-        }
+        midiAutoDJ.neutralizeDeck(deck);
     }
 };
 
@@ -421,19 +495,43 @@ midiAutoDJ.planTransition = function(prev, next) {
 // IDLE: inspect the loaded track once, prepare the transition
 // ---------------------------------------------------------------------------
 
-midiAutoDJ.deckSignature = function(deck) {
-    return deck + ":" + midiAutoDJ.get(deck, "track_samples") + ":" + midiAutoDJ.get(deck, "file_bpm");
+// Identity of the two loaded tracks. A change means a new track was loaded.
+midiAutoDJ.trackSignature = function(prev, next) {
+    var sig = "";
+    for (var i = 0; i < 2; i++) {
+        var deck = (i === 0) ? prev : next;
+        sig += deck + ":" + midiAutoDJ.get(deck, "track_samples") + ":" + midiAutoDJ.get(deck, "file_bpm") + "|";
+    }
+    return sig;
+};
+
+// The cues that feed the phrase seek. A change means the user edited a cue.
+midiAutoDJ.cueSignature = function(prev, next) {
+    return midiAutoDJ.get(prev, "outro_start_position") + ":" + midiAutoDJ.get(prev, "outro_end_position") + "|" +
+           midiAutoDJ.get(next, "intro_start_position") + ":" + midiAutoDJ.get(next, "intro_end_position");
 };
 
 midiAutoDJ.handleIdle = function(prev, next) {
-    var sig = midiAutoDJ.deckSignature(prev) + "|" + midiAutoDJ.deckSignature(next);
+    var sig = midiAutoDJ.trackSignature(prev, next);
     if (sig !== midiAutoDJ.lastSig) { // New track loaded: wait until Mixxx has settled
         midiAutoDJ.lastSig = sig;
+        midiAutoDJ.lastCueSig = midiAutoDJ.cueSignature(prev, next);
         midiAutoDJ.settleTicks = 0;
         midiAutoDJ.prepared = 0;
-        midiAutoDJ.seekTarget = -1.0;
-        midiAutoDJ.seekPending = 0;
-        midiAutoDJ.seekRetries = 0;
+        midiAutoDJ.clearSeek();
+        midiAutoDJ.seekDeck = 0; // Origin belongs to the previous track
+        midiAutoDJ.seekOrigin = -1.0;
+        midiAutoDJ.idlePos = -1.0;
+        midiAutoDJ.manualPos = -1.0;
+        return;
+    }
+
+    var cueSig = midiAutoDJ.cueSignature(prev, next);
+    if (cueSig !== midiAutoDJ.lastCueSig) { // Cue edited: recompute, but keep a start position the user has set
+        midiAutoDJ.lastCueSig = cueSig;
+        midiAutoDJ.settleTicks = 0;
+        midiAutoDJ.prepared = 0;
+        midiAutoDJ.clearSeek();
         return;
     }
 
@@ -447,19 +545,27 @@ midiAutoDJ.handleIdle = function(prev, next) {
         return;
     }
 
-    midiAutoDJ.maintainSeek(next);
+    midiAutoDJ.watchIdleDeck(next);
 };
 
 midiAutoDJ.prepareTransition = function(prev, next) {
     var plan = midiAutoDJ.planTransition(prev, next);
     midiAutoDJ.plan = plan;
 
-    // Key advantage of trial and error: keeps code simple, does not mess with queue ordering
-    if (midiAutoDJ.shouldSkip(prev, next, plan)) {
+    // Key advantage of trial and error: keeps code simple, does not mess with queue ordering.
+    // The same pair is skipped only once: if Mixxx cannot skip (e.g. last track in the queue),
+    // the script must not retry forever.
+    if (midiAutoDJ.shouldSkip(prev, next, plan) && midiAutoDJ.lastSkipSig !== midiAutoDJ.lastSig) {
         midiAutoDJ.log("skip: bpm " + plan.prevBpm + " -> " + plan.nextBpm);
+        midiAutoDJ.lastSkipSig = midiAutoDJ.lastSig;
         midiAutoDJ.doSkip();
         midiAutoDJ.settleTicks = 0; // Next inspection no sooner than refineDuration
         return;
+    }
+
+    // A re-inspection (cue edited) starts from where the deck was before the script moved it
+    if (midiAutoDJ.manualPos < 0.0) {
+        midiAutoDJ.revertSeek(next);
     }
 
     if (midiAutoDJ.adaptiveBpmSearch) {
@@ -478,16 +584,25 @@ midiAutoDJ.prepareTransition = function(prev, next) {
         midiAutoDJ.set(next, "rate", 0.0); // Neutral rate; bpm is unknown
     }
 
-    midiAutoDJ.prepareQuickEffects(prev, next);
+    // The waiting deck stays neutral. Filter and bass are only touched while a transition runs,
+    // so a deck that becomes audible without a proper fade (single track, manual start) sounds normal.
+    midiAutoDJ.neutralizeDeck(next);
 
-    var target = midiAutoDJ.computeSeekTarget(prev, next, plan);
+    // A start position chosen by the user wins over the phrase seek
+    var target = -1.0;
+    if (midiAutoDJ.manualPos < 0.0) {
+        target = midiAutoDJ.computeSeekTarget(prev, next, plan);
+    }
     if (target >= 0.0) {
         midiAutoDJ.applySeek(next, target);
+    } else if (midiAutoDJ.manualPos < 0.0 && midiAutoDJ.idlePos < 0.0) {
+        midiAutoDJ.idlePos = midiAutoDJ.get(next, "playposition"); // Baseline for detecting a manual change
     }
 
     midiAutoDJ.prepared = 1;
     midiAutoDJ.log("prepared deck " + next + ": sync=" + plan.sync + " gap=" + plan.pct.toFixed(1) +
-                   "% seek=" + (target >= 0.0 ? target.toFixed(4) : "none"));
+                   "% seek=" + (target >= 0.0 ? target.toFixed(4) : "none") +
+                   (midiAutoDJ.manualPos >= 0.0 ? " manual=" + midiAutoDJ.manualPos.toFixed(4) : ""));
 };
 
 midiAutoDJ.shouldSkip = function(prev, next, plan) {
@@ -564,16 +679,6 @@ midiAutoDJ.doSkip = function() {
     }
 };
 
-midiAutoDJ.prepareQuickEffects = function(prev, next) {
-    if (!midiAutoDJ.fadeQuickEffect) {
-        return;
-    }
-    var dir = midiAutoDJ.reverseQuickEffect ? -1.0 : 1.0;
-    // To prepare for next fade
-    engine.setValue(midiAutoDJ.quickEffectGroup(next), "super1", 0.5 + dir * midiAutoDJ.fadeRange / 2.0);
-    engine.setValue(midiAutoDJ.quickEffectGroup(prev), "super1", 0.5);
-};
-
 // ---------------------------------------------------------------------------
 // Phrase matching (intro > outro: start the incoming track further into its intro)
 // ---------------------------------------------------------------------------
@@ -627,42 +732,106 @@ midiAutoDJ.computeSeekTarget = function(prev, next, plan) {
 };
 
 midiAutoDJ.applySeek = function(next, target) {
+    midiAutoDJ.seekOrigin = midiAutoDJ.get(next, "playposition");
+    midiAutoDJ.seekDeck = next;
     midiAutoDJ.set(next, "playposition", target);
     midiAutoDJ.seekTarget = target;
+    midiAutoDJ.idlePos = target;
     midiAutoDJ.seekPending = midiAutoDJ.snapSeekToBeat ? 1 : 0;
     midiAutoDJ.seekRetries = 0;
+    midiAutoDJ.seekAge = 0;
 };
 
-// Beat snap (one tick after the seek, when the beat controls have been updated), then verify
-// that Mixxx did not move the idle deck elsewhere. Limited retries, never an endless fight.
-midiAutoDJ.maintainSeek = function(next) {
-    if (midiAutoDJ.seekTarget < 0.0 || midiAutoDJ.isPlaying(next)) {
+// Puts a deck back to where it stood before the script's phrase seek, unless it is playing or the
+// user has chosen a position. Does nothing for a deck the script has not moved.
+midiAutoDJ.revertSeek = function(deck) {
+    if (deck > 0 && deck === midiAutoDJ.seekDeck && midiAutoDJ.seekOrigin >= 0.0 &&
+        midiAutoDJ.manualPos < 0.0 && !midiAutoDJ.isPlaying(deck)) {
+        midiAutoDJ.set(deck, "playposition", midiAutoDJ.seekOrigin);
+        midiAutoDJ.idlePos = midiAutoDJ.seekOrigin;
+    }
+    midiAutoDJ.seekDeck = 0;
+    midiAutoDJ.seekOrigin = -1.0;
+};
+
+// Watches the waiting deck (once per tick, only while it is stopped):
+//  1. beat snap of the phrase seek (one tick after the seek, when the beat controls have been updated),
+//  2. a short settle window in which Mixxx may still move the deck back (limited retries),
+//  3. afterwards every change of the position is a decision of the user. It is remembered and wins:
+//     no further script seek, and it is restored if Mixxx moves the deck when the transition starts.
+midiAutoDJ.watchIdleDeck = function(next) {
+    if (midiAutoDJ.isPlaying(next)) {
         return;
     }
     var total = midiAutoDJ.get(next, "track_samples");
+    if (!(total > 0)) {
+        return;
+    }
     var duration = midiAutoDJ.get(next, "duration");
 
     if (midiAutoDJ.seekPending) {
         midiAutoDJ.seekPending = 0;
         var beat = midiAutoDJ.get(next, "beat_closest");
-        if (beat > 0 && total > 0) {
+        if (beat > 0 && Math.abs(beat / total - midiAutoDJ.seekTarget) * duration < 2.0) { // Sanity check
             var snapped = beat / total;
-            if (Math.abs(snapped - midiAutoDJ.seekTarget) * duration < 2.0) { // Sanity check
-                midiAutoDJ.set(next, "playposition", snapped);
-                midiAutoDJ.seekTarget = snapped;
-                midiAutoDJ.log("seek snapped to beat: " + snapped.toFixed(4));
-            }
+            midiAutoDJ.set(next, "playposition", snapped);
+            midiAutoDJ.seekTarget = snapped;
+            midiAutoDJ.idlePos = snapped;
+            midiAutoDJ.log("seek snapped to beat: " + snapped.toFixed(4));
         }
         return;
     }
 
-    if (midiAutoDJ.seekRetries < 3) {
-        var pos = midiAutoDJ.get(next, "playposition");
-        if (Math.abs(pos - midiAutoDJ.seekTarget) * duration > 1.0) {
-            midiAutoDJ.seekRetries++;
-            midiAutoDJ.set(next, "playposition", midiAutoDJ.seekTarget);
-            midiAutoDJ.log("seek re-applied (" + midiAutoDJ.seekRetries + ")");
+    if (midiAutoDJ.seekTarget >= 0.0) {
+        midiAutoDJ.seekAge++;
+    }
+
+    var pos = midiAutoDJ.get(next, "playposition");
+    if (midiAutoDJ.idlePos < 0.0 || Math.abs(pos - midiAutoDJ.idlePos) * duration <= 0.5) {
+        return; // Unchanged
+    }
+
+    if (midiAutoDJ.seekTarget >= 0.0 && midiAutoDJ.seekAge <= 3 && midiAutoDJ.seekRetries < 3) {
+        midiAutoDJ.seekRetries++; // Mixxx moved the deck right after our seek: set it again
+        midiAutoDJ.set(next, "playposition", midiAutoDJ.seekTarget);
+        midiAutoDJ.log("seek re-applied (" + midiAutoDJ.seekRetries + ")");
+        return;
+    }
+
+    midiAutoDJ.manualPos = pos;
+    midiAutoDJ.idlePos = pos;
+    midiAutoDJ.seekTarget = -1.0; // The script's own seek is void from now on
+    midiAutoDJ.seekPending = 0;
+    midiAutoDJ.log("manual start position on deck " + next + ": " + pos.toFixed(4));
+};
+
+// Called the instant a deck starts playing. If the user chose the start position of the waiting
+// deck and Mixxx has moved it while starting, put it back at once, before it becomes audible.
+midiAutoDJ.onPlay = function(value, group, control) {
+    control = 0; // Satisfy JSHint, but keep Mixxx function signature
+    if (!value || !midiAutoDJ.sleepTimer || midiAutoDJ.fading) {
+        return;
+    }
+    var deck = (group === midiAutoDJ.group(1)) ? 1 : 2;
+    if (deck === midiAutoDJ.prevDeck || !midiAutoDJ.isPlaying(midiAutoDJ.prevDeck)) {
+        return; // Not the incoming deck of a transition
+    }
+    midiAutoDJ.restoreStart(deck);
+};
+
+// Brings the incoming deck to the position the user has chosen (or, without a user choice, to
+// the phrase seek target if Mixxx left it behind that).
+midiAutoDJ.restoreStart = function(next) {
+    var pos = midiAutoDJ.get(next, "playposition");
+    var duration = midiAutoDJ.get(next, "duration");
+    if (midiAutoDJ.manualPos >= 0.0) {
+        if (Math.abs(pos - midiAutoDJ.manualPos) * duration > 0.05) {
+            midiAutoDJ.set(next, "playposition", midiAutoDJ.manualPos);
+            midiAutoDJ.log("user start position restored: " + pos.toFixed(4) + " -> " + midiAutoDJ.manualPos.toFixed(4));
         }
+    } else if (midiAutoDJ.seekTarget >= 0.0 && (midiAutoDJ.seekTarget - pos) * duration > 1.0) {
+        midiAutoDJ.set(next, "playposition", midiAutoDJ.seekTarget);
+        midiAutoDJ.log("seek re-applied at transition start: " + pos.toFixed(4) + " -> " + midiAutoDJ.seekTarget.toFixed(4));
     }
 };
 
@@ -677,19 +846,14 @@ midiAutoDJ.startFade = function(prev, next) {
     midiAutoDJ.syncDone = 0;
     midiAutoDJ.plan = midiAutoDJ.planTransition(prev, next);
 
-    // Mixxx may reposition the incoming deck when it starts it. If it ended up behind the
-    // phrase seek target, correct it once, right at the start where it is still quiet.
-    if (midiAutoDJ.seekTarget >= 0.0) {
-        var pos = midiAutoDJ.get(next, "playposition");
-        var duration = midiAutoDJ.get(next, "duration");
-        midiAutoDJ.log("fade start: incoming pos " + pos.toFixed(4) + ", seek target " + midiAutoDJ.seekTarget.toFixed(4));
-        if ((midiAutoDJ.seekTarget - pos) * duration > 1.0) {
-            midiAutoDJ.set(next, "playposition", midiAutoDJ.seekTarget);
-            midiAutoDJ.log("seek re-applied at fade start");
-        }
-    }
-    midiAutoDJ.seekTarget = -1.0;
-    midiAutoDJ.seekPending = 0;
+    // Mixxx may reposition the incoming deck when it starts it. The play connection has already
+    // corrected that in most cases; this is the safety net, right at the start where it is still quiet.
+    midiAutoDJ.restoreStart(next);
+    midiAutoDJ.clearSeek();
+    midiAutoDJ.manualPos = -1.0;
+    midiAutoDJ.seekDeck = 0; // The incoming deck keeps its position, nothing to undo any more
+    midiAutoDJ.seekOrigin = -1.0;
+    midiAutoDJ.setStatus(2);
     midiAutoDJ.log("fade start: " + prev + " -> " + next + ", sync=" + midiAutoDJ.plan.sync);
 };
 
@@ -711,17 +875,16 @@ midiAutoDJ.endFade = function() {
         }
     }
 
-    // Bass is always restored after a mix, even if the queue is empty
-    if (midiAutoDJ.bassCut) {
-        midiAutoDJ.set(1, "filterLow", 1.0);
-        midiAutoDJ.set(2, "filterLow", 1.0);
-    }
-    midiAutoDJ.prepareQuickEffects(survivor, other);
+    // Filter and bass of BOTH decks are always restored after a mix, even if the queue is empty.
+    // The outgoing deck would otherwise keep its low-pass / cut bass for its next use.
+    midiAutoDJ.neutralizeDeck(survivor);
+    midiAutoDJ.neutralizeDeck(other);
 
     // Force a fresh inspection of whatever Mixxx loads into the free deck next
     midiAutoDJ.lastSig = "";
     midiAutoDJ.prepared = 0;
     midiAutoDJ.settleTicks = 0;
+    midiAutoDJ.setStatus(1);
     midiAutoDJ.log("fade end, deck " + survivor + " plays alone");
 };
 
@@ -823,10 +986,20 @@ midiAutoDJ.updateQuickEffects = function(prev, next, progress) {
     if (!midiAutoDJ.fadeQuickEffect) {
         return;
     }
+    // Two decks playing with the crossfader still on the old deck is not a transition (e.g. the user
+    // started the waiting deck by hand): leave the filters alone until the crossfader actually moves.
+    if (progress < 0.005) {
+        return;
+    }
     // Non-reversed: outgoing 0.5 -> 0.5 - range/2, incoming 0.5 + range/2 -> 0.5
     // Reversed:     outgoing 0.5 -> 0.5 + range/2, incoming 0.5 - range/2 -> 0.5
     var dir = midiAutoDJ.reverseQuickEffect ? -1.0 : 1.0;
     var half = midiAutoDJ.fadeRange / 2.0;
-    engine.setValue(midiAutoDJ.quickEffectGroup(prev), "super1", 0.5 - dir * half * progress);
-    engine.setValue(midiAutoDJ.quickEffectGroup(next), "super1", 0.5 + dir * half * (1.0 - progress));
+    // A deck whose Quick Effect button the user has switched off is left alone
+    if (midiAutoDJ.quickEffectOn(prev)) {
+        engine.setValue(midiAutoDJ.quickEffectGroup(prev), "super1", 0.5 - dir * half * progress);
+    }
+    if (midiAutoDJ.quickEffectOn(next)) {
+        engine.setValue(midiAutoDJ.quickEffectGroup(next), "super1", 0.5 + dir * half * (1.0 - progress));
+    }
 };

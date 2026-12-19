@@ -25,8 +25,18 @@ The script distinguishes IDLE (one deck plays) and FADING (both play). A newly l
 ### 4. Smarter EQ & Fader Handling
 
 - **Bass cut tied to crossfade progress**, so it scales with the transition length. Optional bass swap for the incoming deck.
+- **Filter and bass only during a transition.** The waiting deck is never pre-filtered. A deck that becomes audible without a real transition (single track in the queue, started by hand) therefore always has its full bass. Both decks are reset to neutral when a transition ends.
 - **Clean hand-over:** Disabling Auto DJ releases sync, bass cut and quick effects on both decks, even in the middle of a fade.
 - The crossfader is not forced on startup.
+
+### 5. Your start position wins
+
+Set the start position of the waiting deck by hand (click into its waveform while it is stopped). The script remembers it, skips its own phrase seek and puts the deck back on that position the instant Mixxx starts it. Editing a cue of the waiting track keeps your position. Without a manual position, phrase matching works as before.
+
+### 6. Controls in the Mixxx UI
+
+- **Transition filter on/off:** the Quick Effect button of each deck (mixer section, next to the filter knob). Switched off on a deck, the script does not touch that deck's filter. Switch both off for no filter at all. Option `respectQuickEffectButton`.
+- **Status:** a script cannot create buttons or lamps. If your skin defines a control (e.g. `[Skin],midiAutoDJ_active`), set `midiAutoDJ.statusControl = ["[Skin]", "midiAutoDJ_active"]`. The script writes 0 (off), 1 (armed) and 2 (transition running) into it.
 
 ---
 
@@ -75,10 +85,12 @@ All options are at the top of `midiAutoDJ-scripts.js`.
 | `fadeQuickEffect`, `reverseQuickEffect`, `fadeRange` | `1`, `0`, `0.25` | Quick effect filter fade. |
 | `bassCut` | `1` | Cut the outgoing bass during the fade. |
 | `bassCutStart` / `bassCutEnd` | `0.25` / `0.6` | Fade progress range of the bass cut. Replaces the old `lowChangeRate`. |
+| `respectQuickEffectButton` | `1` | `1`: the deck's Quick Effect button is the live switch for the transition filter. `0`: ignore the buttons. |
 | `bassCutIncoming` | `0` | `1`: incoming deck starts without bass and gets it back over the same range. |
 | `phraseSeek` | `1` | Start the incoming track further into a longer intro (needs cues). |
 | `snapSeekToBeat` | `1` | Snap the phrase seek to the closest beat. |
 | `hardCutAtIntroEnd` | `0` | **`0`: native, Mixxx alone drives the crossfader.** `1`: script forces the crossfader to the incoming deck when its intro has ended. |
+| `statusControl` | `null` | Optional `[group, key]` of a skin control that receives 0 / 1 / 2 (off / armed / transition). |
 | `refineDuration` / `sleepDuration` | `500` / `200` | Settle time before inspecting a new track / timer interval (ms). |
 | `debug` | `0` | `1`: log decisions (gap, sync, seek, fade start/end) to the Mixxx log. |
 
@@ -98,6 +110,7 @@ Set `midiAutoDJ.debug = 1` and watch the log during a few transitions:
 - `prepared deck N: ... seek=...` shows the gap and the phrase seek target.
 - `fade start: incoming pos ..., seek target ...` shows whether Mixxx kept the seek. If the position is far behind the target, the script re-applies it once.
 - `sync engaged` / `sync released` show the sync window.
+- `manual start position on deck N: ...` shows that your position was noticed, `user start position restored: A -> B` that Mixxx had moved the deck at the start and the script put it back.
 
 ---
 
@@ -106,3 +119,4 @@ Set `midiAutoDJ.debug = 1` and watch the log during a few transitions:
 - Original Author: **Sophia Herzog** (2016-2017)
 - Update to Mixxx 2.3: **Stephen Larroque** (2021)
 - Hybrid/Phrase-Matching Mod and state machine rewrite: **budul100** (2025)
+- Filter only during transitions, manual start position, Quick Effect button switch, skip loop fix: **budul100** (2026)
