@@ -173,7 +173,11 @@ midiAutoDJ.refineDuration = 500;    // Time a newly loaded track must stay uncha
 midiAutoDJ.sleepDuration = 200;     // Timer interval. Keep it low for best results.
                                     // Unit: Milliseconds
 
-midiAutoDJ.statusControl = null;    // Optional status output for a skin element, as [group, key], e.g.
+midiAutoDJ.resetTempoOnDisable = 1; // 1: When Auto DJ is switched off, both decks go back to their original tempo
+                                    // (pitch slider centred). 0: leave the tempo as it is.
+                                    // Unit: Binary
+
+midiAutoDJ.statusControl = null;   // Optional status output for a skin element, as [group, key], e.g.
                                     // ["[Skin]", "midiAutoDJ_active"]. The control must be defined by the skin
                                     // (Mixxx scripts cannot create controls). Leave null if unused.
                                     // Values written: 0 = script off, 1 = armed (Auto DJ on), 2 = transition running.
@@ -351,6 +355,13 @@ midiAutoDJ.toggle = function(value, group, control) { // Called by signal connec
         midiAutoDJ.stopTimer();
         // Hand a clean mixer back to the user, even if a fade was in progress
         midiAutoDJ.releaseControls();
+
+        // Tempo goes back to the original of the loaded track (the script may have pitched both decks)
+        if (midiAutoDJ.resetTempoOnDisable) {
+            for (var deck = 1; deck <= 2; deck++) {
+                midiAutoDJ.set(deck, "rate", 0.0);
+            }
+        }
 
         // Put a stopped deck back where it was if the script (and not the user) moved it by a phrase seek
         midiAutoDJ.revertSeek(midiAutoDJ.seekDeck);

@@ -90,6 +90,7 @@ All options are at the top of `midiAutoDJ-scripts.js`.
 | `phraseSeek` | `1` | Start the incoming track further into a longer intro (needs cues). |
 | `snapSeekToBeat` | `1` | Snap the phrase seek to the closest beat. |
 | `hardCutAtIntroEnd` | `0` | **`0`: native, Mixxx alone drives the crossfader.** `1`: script forces the crossfader to the incoming deck when its intro has ended. |
+| `resetTempoOnDisable` | `1` | `1`: switching Auto DJ off puts both decks back to their original tempo. |
 | `statusControl` | `null` | Optional `[group, key]` of a skin control that receives 0 / 1 / 2 (off / armed / transition). |
 | `refineDuration` / `sleepDuration` | `500` / `200` | Settle time before inspecting a new track / timer interval (ms). |
 | `debug` | `0` | `1`: log decisions (gap, sync, seek, fade start/end) to the Mixxx log. |
